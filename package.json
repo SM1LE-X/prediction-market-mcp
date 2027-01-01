@@ -1,7 +1,7 @@
 {
   "name": "prediction-market-mcp",
-  "version": "1.0.0",
-  "description": "Production-grade Prediction-Market & Sports Betting MCP Server (Polymarket + Kalshi, live CLOB depth, sweep slippage, de-vig, arb, and Kelly sizing)",
+  "version": "2.0.0",
+  "description": "Prediction-Market & Sports Betting MCP Server (Polymarket, Kalshi, Manifold): live CLOB microstructure, sweep slippage, price history, opportunity scanner, de-vig, arb, and correlated portfolio Kelly.",
   "type": "module",
   "license": "MIT",
   "bin": {
@@ -20,6 +20,7 @@
     "test": "bun test",
     "test:unit": "bun test test/unit",
     "test:e2e": "bun test test/e2e",
+    "bench": "bun run scripts/bench.ts",
     "typecheck": "bunx tsc --noEmit"
   },
   "engines": {
@@ -31,6 +32,7 @@
     "prediction-markets",
     "polymarket",
     "kalshi",
+    "manifold",
     "sports-betting",
     "kelly-criterion",
     "devig",

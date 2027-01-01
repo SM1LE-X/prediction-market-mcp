@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { logger } from "../lib/logger.js";
 import { createPredictionMarketServer, SERVER_NAME, SERVER_VERSION } from "../server.js";
+import { TOOL_NAMES } from "../tools/register.js";
 import { VenueService } from "../venues/index.js";
 
 export interface HttpTransportOptions {
@@ -59,6 +60,43 @@ export function startHttpServer(options: HttpTransportOptions): RunningHttpServe
 
       if (req.method === "OPTIONS") {
         return new Response(null, { status: 204, headers: corsHeaders() });
+      }
+
+      if (url.pathname === "/.well-known/mcp/server-card.json" && req.method === "GET") {
+        return withCors(
+          Response.json({
+            schemaVersion: "2027-01",
+            serverInfo: {
+              name: SERVER_NAME,
+              version: SERVER_VERSION,
+              description:
+                "Live Prediction-Market & Sports Betting MCP Server (Polymarket, Kalshi, Manifold): orderbook microstructure, sweep slippage, price history, opportunity scanner, de-vig, arb, and correlated portfolio Kelly.",
+              repository: "https://github.com/SM1LE-X/prediction-market-mcp",
+            },
+            transports: {
+              streamableHttp: {
+                endpoint: `${url.origin}/mcp`,
+                methods: ["POST", "GET", "DELETE"],
+              },
+              stdio: {
+                command: "prediction-market-mcp",
+              },
+            },
+            healthEndpoint: `${url.origin}/health`,
+            capabilities: {
+              tools: { listChanged: false },
+              resources: { subscribe: false, listChanged: false },
+              prompts: { listChanged: false },
+            },
+            venues: ["polymarket", "kalshi", "manifold"],
+            tools: [...TOOL_NAMES],
+            resources: [
+              "prediction-market://venues/status",
+              "prediction-market://markets/{venue}/{id}",
+            ],
+            prompts: ["find_edge", "analyze_market_liquidity", "audit_resolution_risk"],
+          })
+        );
       }
 
       if (url.pathname === "/health" && req.method === "GET") {
@@ -138,7 +176,11 @@ export function startHttpServer(options: HttpTransportOptions): RunningHttpServe
         Response.json(
           {
             error: "Not Found",
-            endpoints: { mcp: "/mcp", health: "/health" },
+            endpoints: {
+              mcp: "/mcp",
+              health: "/health",
+              serverCard: "/.well-known/mcp/server-card.json",
+            },
           },
           { status: 404 }
         )
@@ -153,6 +195,7 @@ export function startHttpServer(options: HttpTransportOptions): RunningHttpServe
   logger.info("http_server_started", {
     url: `${baseUrl}/mcp`,
     health: `${baseUrl}/health`,
+    serverCard: `${baseUrl}/.well-known/mcp/server-card.json`,
     version: SERVER_VERSION,
   });
 

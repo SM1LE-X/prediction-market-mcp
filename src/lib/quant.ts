@@ -1,4 +1,4 @@
-import type { OrderbookLevel } from "../types.js";
+import type { OrderbookLevel, OrderbookMicrostructure, PriceHistoryPoint } from "../types.js";
 
 export type OddsFormat = "american" | "decimal" | "implied";
 
@@ -82,12 +82,9 @@ function solvePowerExponent(rawProbs: number[]): number {
   const sum = rawProbs.reduce((acc, p) => acc + p, 0);
   if (Math.abs(sum - 1) < 1e-12) return 1;
 
-  // If sum > 1 (normal bookmaker vig), k > 1 shrinks probabilities.
-  // If sum < 1 (negative hold / arb), 0 < k < 1 expands probabilities.
   let lo = sum > 1 ? 1 : 1e-4;
   let hi = sum > 1 ? 20 : 1;
 
-  // Expand upper bound if vig is extreme
   if (sum > 1) {
     while (rawProbs.reduce((acc, p) => acc + Math.pow(p, hi), 0) > 1 && hi < 200) {
       hi *= 2;
@@ -129,7 +126,9 @@ export function devigOdds(params: {
   const powerProbs = powerProbsRaw.map((p) => p / powerSum);
 
   const outcomes: DevigOutcomeResult[] = rawProbs.map((raw, idx) => {
-    const label = params.labels?.[idx] ?? (params.odds.length === 2 ? (idx === 0 ? "Yes / Side A" : "No / Side B") : `Outcome ${idx + 1}`);
+    const label =
+      params.labels?.[idx] ??
+      (params.odds.length === 2 ? (idx === 0 ? "Yes / Side A" : "No / Side B") : `Outcome ${idx + 1}`);
     const pPower = powerProbs[idx] ?? 0;
     const pProp = propProbs[idx] ?? 0;
     return {
@@ -278,6 +277,142 @@ export function simulateOrderbookSweep(asks: OrderbookLevel[], usdSize: number):
   };
 }
 
+/**
+ * Compute orderbook microstructure metrics:
+ * - imbalanceRatio: (bidDepth - askDepth) / (bidDepth + askDepth) in [-1, 1]
+ * - microprice: top-of-book size-weighted mid price
+ * - effectiveSpread1kBps: VWAP($1k buy) - VWAP($1k sell) in bps
+ */
+export function computeOrderbookMicrostructure(
+  bids: OrderbookLevel[],
+  asks: OrderbookLevel[],
+  bookType: "clob" | "cpmm_synthetic" = "clob"
+): OrderbookMicrostructure {
+  const totalBidUsd = bids.length > 0 ? (bids[bids.length - 1]?.cumulativeUsd ?? 0) : 0;
+  const totalAskUsd = asks.length > 0 ? (asks[asks.length - 1]?.cumulativeUsd ?? 0) : 0;
+  const sumDepth = totalBidUsd + totalAskUsd;
+  const imbalanceRatio = sumDepth > 0 ? round((totalBidUsd - totalAskUsd) / sumDepth, 4) : null;
+
+  const topBid = bids[0];
+  const topAsk = asks[0];
+  let microprice: number | null = null;
+  if (topBid && topAsk && topBid.size + topAsk.size > 0) {
+    microprice = round(
+      (topBid.price * topAsk.size + topAsk.price * topBid.size) / (topBid.size + topAsk.size),
+      6
+    );
+  }
+
+  let effectiveSpread1kBps: number | null = null;
+  if (bids.length > 0 && asks.length > 0) {
+    const buySim = simulateOrderbookSweep(asks, 1000);
+    // Sweep bids descending for a $1k sell
+    let rem = 1000;
+    let sellProceeds = 0;
+    let sellShares = 0;
+    for (const lvl of bids) {
+      if (rem <= 1e-9) break;
+      const cap = lvl.price * lvl.size;
+      if (cap <= rem) {
+        sellProceeds += cap;
+        sellShares += lvl.size;
+        rem -= cap;
+      } else {
+        sellProceeds += rem;
+        sellShares += rem / lvl.price;
+        rem = 0;
+      }
+    }
+    const sellVwap = sellShares > 0 ? sellProceeds / sellShares : null;
+    if (buySim.vwapPrice !== null && sellVwap !== null && buySim.vwapPrice >= sellVwap) {
+      effectiveSpread1kBps = Math.round((buySim.vwapPrice - sellVwap) * 10_000);
+    }
+  }
+
+  return {
+    imbalanceRatio,
+    microprice,
+    effectiveSpread1kBps,
+    bookType,
+  };
+}
+
+/** Analyze price history points into deltas, range, volatility, and steam classification. */
+export function summarizePriceHistory(points: PriceHistoryPoint[]): {
+  latestPrice: number | null;
+  high: number | null;
+  low: number | null;
+  delta1hBps: number | null;
+  delta24hBps: number | null;
+  realizedVolBps: number | null;
+  steamFlag: "bullish_steam" | "bearish_steam" | "stable";
+} {
+  if (points.length === 0) {
+    return {
+      latestPrice: null,
+      high: null,
+      low: null,
+      delta1hBps: null,
+      delta24hBps: null,
+      realizedVolBps: null,
+      steamFlag: "stable",
+    };
+  }
+
+  const sorted = [...points].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+  const latest = sorted[sorted.length - 1]!;
+  const latestMs = Date.parse(latest.timestamp);
+
+  let high = -Infinity;
+  let low = Infinity;
+  for (const pt of sorted) {
+    if (pt.price > high) high = pt.price;
+    if (pt.price < low) low = pt.price;
+  }
+
+  const findPointAtOrBefore = (targetMs: number): PriceHistoryPoint | null => {
+    let best: PriceHistoryPoint | null = null;
+    for (const pt of sorted) {
+      if (Date.parse(pt.timestamp) <= targetMs) best = pt;
+      else break;
+    }
+    return best ?? sorted[0] ?? null;
+  };
+
+  const p1h = findPointAtOrBefore(latestMs - 3_600_000);
+  const p24h = findPointAtOrBefore(latestMs - 86_400_000);
+  const delta1hBps = p1h ? Math.round((latest.price - p1h.price) * 10_000) : null;
+  const delta24hBps = p24h ? Math.round((latest.price - p24h.price) * 10_000) : null;
+
+  let realizedVolBps: number | null = null;
+  if (sorted.length >= 2) {
+    const diffs: number[] = [];
+    for (let i = 1; i < sorted.length; i += 1) {
+      diffs.push((sorted[i]!.price - sorted[i - 1]!.price) * 10_000);
+    }
+    const mean = diffs.reduce((a, b) => a + b, 0) / diffs.length;
+    const variance = diffs.reduce((a, b) => a + (b - mean) ** 2, 0) / diffs.length;
+    realizedVolBps = round(Math.sqrt(variance), 2);
+  }
+
+  let steamFlag: "bullish_steam" | "bearish_steam" | "stable" = "stable";
+  if ((delta1hBps !== null && delta1hBps >= 300) || (delta24hBps !== null && delta24hBps >= 500)) {
+    steamFlag = "bullish_steam";
+  } else if ((delta1hBps !== null && delta1hBps <= -300) || (delta24hBps !== null && delta24hBps <= -500)) {
+    steamFlag = "bearish_steam";
+  }
+
+  return {
+    latestPrice: round(latest.price, 6),
+    high: round(high, 6),
+    low: round(low, 6),
+    delta1hBps,
+    delta24hBps,
+    realizedVolBps,
+    steamFlag,
+  };
+}
+
 export interface ArbitrageLeg {
   venue: string;
   side: "YES" | "NO";
@@ -313,10 +448,6 @@ export interface ArbitrageComparisonResult {
   };
 }
 
-/**
- * Evaluate two-way cross-venue arbitrage between Venue A (yes/no prices) and Venue B (yes/no prices).
- * Fee bps is applied as an effective cost markup on each leg: effectivePrice = price * (1 + feeBps / 10000).
- */
 export function compareBinaryVenues(params: {
   venueAName: string;
   venueAYes: number;
@@ -423,7 +554,6 @@ export function compareBinaryVenues(params: {
   };
 }
 
-/** Deterministic Mulberry32 PRNG for reproducible Monte Carlo simulations. */
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -481,7 +611,7 @@ export function sizeKellyWithMonteCarlo(params: {
   if (marketPrice <= 0 || marketPrice >= 1) throw new Error("marketPrice must be strictly between 0 and 1");
   if (kellyMultiplier <= 0 || kellyMultiplier > 2) throw new Error("kellyMultiplier must be in (0, 2]");
 
-  const b = (1 - marketPrice) / marketPrice; // net profit per $1 risked
+  const b = (1 - marketPrice) / marketPrice;
   const q = 1 - p;
   const rawFullKelly = (b * p - q) / b;
   const fullKellyFraction = Math.max(0, rawFullKelly);
@@ -554,5 +684,158 @@ export function sizeKellyWithMonteCarlo(params: {
       probabilityOfProfitPct: round((profitablePaths / paths) * 100, 2),
       p95MaxDrawdownPct: round(percentile(maxDrawdowns, 0.95) * 100, 2),
     },
+  };
+}
+
+export interface PortfolioBetInput {
+  label: string;
+  fairProbability: number;
+  marketPrice: number;
+}
+
+export interface PortfolioKellyAllocation {
+  label: string;
+  fairProbability: number;
+  marketPrice: number;
+  edgeBps: number;
+  evPct: number;
+  standaloneFullKellyPct: number;
+  adjustedAllocationPct: number;
+  recommendedStakeUsd: number;
+}
+
+export interface PortfolioKellyResult {
+  mode: "portfolio";
+  bankrollUsd: number;
+  kellyMultiplier: number;
+  pairwiseCorrelation: number;
+  maxTotalExposurePct: number;
+  totalAllocatedPct: number;
+  totalAllocatedUsd: number;
+  exposureCapped: boolean;
+  allocations: PortfolioKellyAllocation[];
+}
+
+/**
+ * Correlated multi-bet portfolio Kelly sizing (quadratic mean-variance approximation):
+ * Solves f* = Sigma^-1 * mu using Cholesky / Gaussian elimination on the return covariance matrix
+ * where Var(r_i) = p_i(1 - p_i) / price_i^2 and Cov(r_i, r_j) = rho * std_i * std_j.
+ * Positive-only long constraints + fractional multiplier + hard total-exposure cap.
+ */
+export function sizePortfolioKelly(params: {
+  bankrollUsd: number;
+  bets: PortfolioBetInput[];
+  kellyMultiplier: number;
+  correlation?: number;
+  maxTotalExposurePct?: number;
+}): PortfolioKellyResult {
+  const { bankrollUsd, bets, kellyMultiplier } = params;
+  const rho = params.correlation ?? 0;
+  const maxExposurePct = params.maxTotalExposurePct ?? 35;
+
+  if (bankrollUsd <= 0) throw new Error("bankrollUsd must be > 0");
+  if (bets.length === 0) throw new Error("bets array must contain at least 1 bet");
+  if (rho < 0 || rho >= 0.99) throw new Error("correlation must be in [0, 0.99)");
+  if (maxExposurePct <= 0 || maxExposurePct > 100) throw new Error("maxTotalExposurePct must be in (0, 100]");
+
+  const n = bets.length;
+  const mu: number[] = [];
+  const std: number[] = [];
+  const standaloneFull: number[] = [];
+
+  for (const bet of bets) {
+    if (bet.fairProbability <= 0 || bet.fairProbability >= 1) {
+      throw new Error(`Invalid fairProbability for "${bet.label}": ${bet.fairProbability}`);
+    }
+    if (bet.marketPrice <= 0 || bet.marketPrice >= 1) {
+      throw new Error(`Invalid marketPrice for "${bet.label}": ${bet.marketPrice}`);
+    }
+    const b = (1 - bet.marketPrice) / bet.marketPrice;
+    const meanRet = bet.fairProbability * b - (1 - bet.fairProbability);
+    const variance = (bet.fairProbability * (1 - bet.fairProbability)) / (bet.marketPrice * bet.marketPrice);
+    mu.push(Math.max(0, meanRet));
+    std.push(Math.sqrt(variance));
+    standaloneFull.push(Math.max(0, meanRet / b));
+  }
+
+  // Build covariance matrix Sigma (n x n) and solve Sigma * f = mu via Gaussian elimination with partial pivoting
+  const A: number[][] = Array.from({ length: n }, (_, i) =>
+    Array.from({ length: n }, (_, j) => {
+      const si = std[i]!;
+      const sj = std[j]!;
+      return i === j ? si * si : rho * si * sj;
+    })
+  );
+  const rhs = [...mu];
+
+  for (let col = 0; col < n; col += 1) {
+    let pivotRow = col;
+    for (let r = col + 1; r < n; r += 1) {
+      if (Math.abs(A[r]![col]!) > Math.abs(A[pivotRow]![col]!)) pivotRow = r;
+    }
+    if (pivotRow !== col) {
+      [A[col], A[pivotRow]] = [A[pivotRow]!, A[col]!];
+      [rhs[col], rhs[pivotRow]] = [rhs[pivotRow]!, rhs[col]!];
+    }
+    const pivot = A[col]![col]!;
+    if (Math.abs(pivot) < 1e-12) continue;
+    for (let r = col + 1; r < n; r += 1) {
+      const factor = A[r]![col]! / pivot;
+      for (let c = col; c < n; c += 1) {
+        A[r]![c] = A[r]![c]! - factor * A[col]![c]!;
+      }
+      rhs[r] = rhs[r]! - factor * rhs[col]!;
+    }
+  }
+
+  const rawWeights = new Array<number>(n).fill(0);
+  for (let r = n - 1; r >= 0; r -= 1) {
+    const pivot = A[r]![r]!;
+    if (Math.abs(pivot) < 1e-12) {
+      rawWeights[r] = 0;
+      continue;
+    }
+    let sum = rhs[r]!;
+    for (let c = r + 1; c < n; c += 1) {
+      sum -= A[r]![c]! * rawWeights[c]!;
+    }
+    rawWeights[r] = Math.max(0, sum / pivot);
+  }
+
+  // Apply Kelly multiplier & cap by standalone full Kelly * multiplier
+  let scaled = rawWeights.map((w, i) => Math.min(w * kellyMultiplier, standaloneFull[i]! * kellyMultiplier));
+  const totalFrac = scaled.reduce((a, b) => a + b, 0);
+  const capFrac = maxExposurePct / 100;
+  let exposureCapped = false;
+  if (totalFrac > capFrac && totalFrac > 0) {
+    const ratio = capFrac / totalFrac;
+    scaled = scaled.map((w) => w * ratio);
+    exposureCapped = true;
+  }
+
+  const finalTotalFrac = scaled.reduce((a, b) => a + b, 0);
+
+  return {
+    mode: "portfolio",
+    bankrollUsd: round(bankrollUsd, 2),
+    kellyMultiplier: round(kellyMultiplier, 4),
+    pairwiseCorrelation: round(rho, 4),
+    maxTotalExposurePct: round(maxExposurePct, 2),
+    totalAllocatedPct: round(finalTotalFrac * 100, 3),
+    totalAllocatedUsd: round(bankrollUsd * finalTotalFrac, 2),
+    exposureCapped,
+    allocations: bets.map((bet, i) => {
+      const allocFrac = scaled[i] ?? 0;
+      return {
+        label: bet.label,
+        fairProbability: round(bet.fairProbability, 6),
+        marketPrice: round(bet.marketPrice, 6),
+        edgeBps: Math.round((bet.fairProbability - bet.marketPrice) * 10_000),
+        evPct: round(((bet.fairProbability / bet.marketPrice) - 1) * 100, 3),
+        standaloneFullKellyPct: round((standaloneFull[i] ?? 0) * 100, 3),
+        adjustedAllocationPct: round(allocFrac * 100, 3),
+        recommendedStakeUsd: round(bankrollUsd * allocFrac, 2),
+      };
+    }),
   };
 }

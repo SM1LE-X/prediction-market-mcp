@@ -1,12 +1,20 @@
 import { TtlLruCache } from "../lib/cache.js";
 import { ResilientHttpClient } from "../lib/http.js";
-import { probabilityToAmericanOdds, probabilityToDecimalOdds, round } from "../lib/quant.js";
+import {
+  computeOrderbookMicrostructure,
+  probabilityToAmericanOdds,
+  probabilityToDecimalOdds,
+  round,
+  summarizePriceHistory,
+} from "../lib/quant.js";
 import type {
   CacheStats,
   MarketStatus,
   NormalizedMarket,
   NormalizedOrderbook,
   OrderbookLevel,
+  PriceHistoryPoint,
+  PriceHistorySummary,
   VenueHealth,
 } from "../types.js";
 
@@ -47,6 +55,7 @@ export interface RawKalshiMarket {
 
 export interface RawKalshiEvent {
   event_ticker: string;
+  series_ticker?: string;
   title?: string;
   category?: string;
   markets?: RawKalshiMarket[];
@@ -61,6 +70,13 @@ export interface RawKalshiOrderbookResponse {
     yes?: Array<[number, number]>;
     no?: Array<[number, number]>;
   };
+}
+
+interface RawKalshiCandlestick {
+  end_period_ts: number;
+  price?: { close_dollars?: string; previous_dollars?: string };
+  yes_bid?: { close_dollars?: string };
+  yes_ask?: { close_dollars?: string };
 }
 
 function toNum(val: string | number | undefined | null): number {
@@ -80,15 +96,25 @@ function parseDollarPrice(dollars: string | number | undefined, cents: number | 
   return null;
 }
 
+function inferKalshiCategory(raw: RawKalshiMarket, eventCategory?: string): string {
+  if (raw.category?.trim()) return raw.category.trim();
+  if (eventCategory?.trim()) return eventCategory.trim();
+  const t = raw.ticker.toUpperCase();
+  if (/^KX(NBA|NFL|NHL|MLB|UFC|NCAA|SOCCER|TENNIS|GOLF)/.test(t)) return "Sports";
+  if (/^KX(BTC|ETH|SOL|CRYPTO)/.test(t)) return "Crypto";
+  if (/^KX(FED|CPI|GDP|RATE|FOMC|TRUMP|ELECT)/.test(t)) return "Politics & Macro";
+  return "General";
+}
+
 export function normalizeKalshiMarket(
   raw: RawKalshiMarket,
   eventCategory?: string,
-  eventTitle?: string
+  eventTitle?: string,
+  includeRules = true
 ): NormalizedMarket {
   const yesBid = parseDollarPrice(raw.yes_bid_dollars, raw.yes_bid);
   const yesAsk = parseDollarPrice(raw.yes_ask_dollars, raw.yes_ask);
   const noBid = parseDollarPrice(raw.no_bid_dollars, raw.no_bid);
-  const noAsk = parseDollarPrice(raw.no_ask_dollars, raw.no_ask);
   const lastPrice = parseDollarPrice(raw.last_price_dollars, raw.last_price);
 
   let yesPrice = 0.5;
@@ -131,13 +157,14 @@ export function normalizeKalshiMarket(
 
   const rules = [raw.rules_primary?.trim(), raw.rules_secondary?.trim()].filter(Boolean).join("\n\n") || null;
   const eventTicker = raw.event_ticker ?? raw.ticker;
+  const seriesTicker = eventTicker.split("-")[0] ?? raw.ticker.split("-")[0];
 
   return {
     venue: "kalshi",
     id: raw.ticker,
     slug: eventTicker,
     question,
-    category: raw.category?.trim() || eventCategory?.trim() || "General",
+    category: inferKalshiCategory(raw, eventCategory),
     status,
     outcomes: [
       {
@@ -163,10 +190,11 @@ export function normalizeKalshiMarket(
     liquidity: round(liquidity, 2),
     closeTime: raw.close_time ?? null,
     resolutionSource: "Kalshi Exchange Rules",
-    resolutionRules: rules,
+    ...(includeRules ? { resolutionRules: rules } : {}),
     url: `https://kalshi.com/markets/${eventTicker.toLowerCase()}`,
     venueMeta: {
       eventTicker,
+      seriesTicker,
       yesBid,
       yesAsk: yesAsk ?? (noBid !== null ? round(1 - noBid, 6) : null),
     },
@@ -191,11 +219,6 @@ function buildOrderbookSide(levels: Array<{ price: number; size: number }>, sort
   });
 }
 
-/**
- * In Kalshi's binary CLOB, resting orders are reported as bids on YES and bids on NO.
- * A resting NO bid at price q is economically identical to a YES ask at price (1 - q),
- * and a resting YES bid at price p is economically identical to a NO ask at price (1 - p).
- */
 export function normalizeKalshiOrderbook(
   raw: RawKalshiOrderbookResponse,
   ticker: string,
@@ -261,6 +284,7 @@ export function normalizeKalshiOrderbook(
     spreadBps,
     totalBidDepthUsd: bids.length > 0 ? (bids[bids.length - 1]?.cumulativeUsd ?? 0) : 0,
     totalAskDepthUsd: asks.length > 0 ? (asks[asks.length - 1]?.cumulativeUsd ?? 0) : 0,
+    microstructure: computeOrderbookMicrostructure(bids, asks, "clob"),
   };
 }
 
@@ -271,26 +295,43 @@ export class KalshiAdapter {
 
   constructor(private readonly http: ResilientHttpClient = new ResilientHttpClient()) {}
 
-  async listActiveMarkets(limit = 100): Promise<NormalizedMarket[]> {
+  async listActiveMarkets(limit = 120): Promise<NormalizedMarket[]> {
     const capped = Math.min(Math.max(limit, 1), 200);
     return this.marketCache.getOrSet(`active:${capped}`, async () => {
-      // Query open events with nested markets to get rich real single-event markets (not MVE parlay spam)
-      const url = `${KALSHI_BASE}/events?status=open&with_nested_markets=true&limit=60`;
-      const resp = await this.http.getJson<{ events?: RawKalshiEvent[] }>(url);
-      const markets: NormalizedMarket[] = [];
-      for (const ev of resp.events ?? []) {
-        for (const m of ev.markets ?? []) {
-          if (m.mve_collection_ticker) continue;
-          markets.push(normalizeKalshiMarket(m, ev.category, ev.title));
+      // Combine open events + non-MVE open markets in parallel for high recall across sports, macro, and science
+      const [eventsRes, marketsRes] = await Promise.allSettled([
+        this.http.getJson<{ events?: RawKalshiEvent[] }>(
+          `${KALSHI_BASE}/events?status=open&with_nested_markets=true&limit=50`
+        ),
+        this.http.getJson<{ markets?: RawKalshiMarket[] }>(
+          `${KALSHI_BASE}/markets?status=open&limit=100&mve_filter=exclude`
+        ),
+      ]);
+
+      const byTicker = new Map<string, NormalizedMarket>();
+      if (eventsRes.status === "fulfilled") {
+        for (const ev of eventsRes.value.events ?? []) {
+          for (const m of ev.markets ?? []) {
+            if (m.mve_collection_ticker) continue;
+            byTicker.set(m.ticker, normalizeKalshiMarket(m, ev.category, ev.title, false));
+          }
         }
       }
-      markets.sort((a, b) => b.volume24h - a.volume24h || b.liquidity - a.liquidity);
-      return markets.slice(0, capped);
+      if (marketsRes.status === "fulfilled") {
+        for (const m of marketsRes.value.markets ?? []) {
+          if (m.mve_collection_ticker || byTicker.has(m.ticker)) continue;
+          byTicker.set(m.ticker, normalizeKalshiMarket(m, undefined, undefined, false));
+        }
+      }
+
+      const list = Array.from(byTicker.values());
+      list.sort((a, b) => b.volume24h - a.volume24h || b.liquidity - a.liquidity);
+      return list.slice(0, capped);
     });
   }
 
   async getMarket(ticker: string): Promise<NormalizedMarket> {
-    const cleanTicker = ticker.trim().toUpperCase();
+    const cleanTicker = ticker.trim().replace(/:(yes|no)$/i, "").toUpperCase();
     return this.detailCache.getOrSet(`market:${cleanTicker}`, async () => {
       const resp = await this.http.getJson<{ market?: RawKalshiMarket }>(
         `${KALSHI_BASE}/markets/${encodeURIComponent(cleanTicker)}`
@@ -298,7 +339,7 @@ export class KalshiAdapter {
       if (!resp.market) {
         throw new Error(`Kalshi market not found for ticker "${cleanTicker}"`);
       }
-      return normalizeKalshiMarket(resp.market);
+      return normalizeKalshiMarket(resp.market, undefined, undefined, true);
     });
   }
 
@@ -310,6 +351,59 @@ export class KalshiAdapter {
       );
       return normalizeKalshiOrderbook(raw, cleanTicker, outcome);
     });
+  }
+
+  async getPriceHistory(
+    ticker: string,
+    interval: "6h" | "1d" | "1w" | "1m" = "1d"
+  ): Promise<PriceHistorySummary> {
+    const cleanTicker = ticker.trim().replace(/:(yes|no)$/i, "").toUpperCase();
+    const seriesTicker = cleanTicker.split("-")[0] ?? cleanTicker;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const windowMap: Record<typeof interval, { seconds: number; periodMinutes: number }> = {
+      "6h": { seconds: 6 * 3600, periodMinutes: 1 },
+      "1d": { seconds: 24 * 3600, periodMinutes: 60 },
+      "1w": { seconds: 7 * 24 * 3600, periodMinutes: 60 },
+      "1m": { seconds: 30 * 24 * 3600, periodMinutes: 1440 },
+    };
+    const cfg = windowMap[interval];
+    const startTs = nowSec - cfg.seconds;
+    const url = `${KALSHI_BASE}/series/${encodeURIComponent(seriesTicker)}/markets/${encodeURIComponent(cleanTicker)}/candlesticks?period_interval=${cfg.periodMinutes}&start_ts=${startTs}&end_ts=${nowSec}`;
+
+    const resp = await this.http.getJson<{ candlesticks?: RawKalshiCandlestick[] }>(url);
+    const points: PriceHistoryPoint[] = [];
+    for (const c of resp.candlesticks ?? []) {
+      const bid = c.yes_bid?.close_dollars ? Number(c.yes_bid.close_dollars) : NaN;
+      const ask = c.yes_ask?.close_dollars ? Number(c.yes_ask.close_dollars) : NaN;
+      const close = c.price?.close_dollars
+        ? Number(c.price.close_dollars)
+        : c.price?.previous_dollars
+          ? Number(c.price.previous_dollars)
+          : NaN;
+      const price =
+        Number.isFinite(close) && close > 0
+          ? close
+          : Number.isFinite(bid) && Number.isFinite(ask)
+            ? (bid + ask) / 2
+            : NaN;
+      if (Number.isFinite(price) && price > 0 && price < 1) {
+        points.push({
+          timestamp: new Date(c.end_period_ts * 1000).toISOString(),
+          price: round(price, 6),
+        });
+      }
+    }
+
+    const summary = summarizePriceHistory(points);
+    return {
+      venue: "kalshi",
+      marketId: cleanTicker,
+      tokenId: `${cleanTicker}:yes`,
+      interval,
+      pointCount: points.length,
+      ...summary,
+      points: points.slice(-48),
+    };
   }
 
   async health(): Promise<VenueHealth> {

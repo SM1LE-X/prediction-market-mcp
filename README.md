@@ -1,19 +1,50 @@
 # prediction-market-mcp
 
-Production-grade **Prediction-Market & Sports Betting MCP Server** with live **Polymarket** (Gamma + CLOB) and **Kalshi** (Trade API v2) adapters, real-time orderbook sweep simulation, Power/Proportional de-vig math, cross-venue arbitrage detection, and fractional Kelly + Monte Carlo bankroll sizing.
+Live **Prediction-Market & Sports Betting MCP Server** for **Polymarket**, **Kalshi**, and **Manifold Markets**. Built on Bun + strict TypeScript with dual transports (`stdio` + Streamable HTTP), 2027 MCP discovery (`/.well-known/mcp/server-card.json`), dynamic resource templates, CLOB microstructure analytics, live price history, multi-venue opportunity scanning, Power/Proportional de-vig, arbitrage math, and correlated portfolio Kelly sizing.
 
-Supports both **stdio** (Cursor, Claude Desktop, local MCP hosts) and **Streamable HTTP** (`/mcp` + `/health`, Docker-ready) transports.
+---
 
-## Features
+## Protocol & Transport Surface
 
-- **Dual Transports**:
-  - `stdio` (default) — 100% clean JSON-RPC `stdout`, structured JSON logs strictly on `stderr`.
-  - `Streamable HTTP` (`--http --port 3000` or `MCP_TRANSPORT=http`) — stateful `/mcp` sessions + `GET /health`.
-- **Live Multi-Venue Adapters**:
-  - **Polymarket**: Gamma API (`/markets`) + CLOB API (`/book`).
-  - **Kalshi**: Trade API v2 (`/events`, `/markets/{ticker}`, `/markets/{ticker}/orderbook` with automatic binary YES/NO book inversion).
-  - Resilient HTTP client with `AbortController` timeouts, exponential backoff + jitter retries on `429`/`5xx`, and in-memory TTL/LRU caching (15s market lists, 3s orderbooks).
-- **7 Production MCP Tools**, **1 Live Status Resource**, and **3 Desk Prompts**.
+- **Transports**:
+  - `stdio` (default): pure JSON-RPC on `stdout`, structured JSON logs strictly on `stderr` (`LOG_LEVEL`).
+  - `Streamable HTTP` (`--http --port 3000` or `MCP_TRANSPORT=http`): stateful `POST/GET/DELETE /mcp`, `GET /health`, and `GET /.well-known/mcp/server-card.json`.
+- **MCP Primitives**:
+  - **9 Tools** with MCP `annotations` (`readOnlyHint: true`, `idempotentHint`, `openWorldHint`) and typed `structuredContent`.
+  - **1 Static Resource**: `prediction-market://venues/status` (live 3-venue health, latency ms, TTL/LRU cache metrics).
+  - **1 Dynamic Resource Template**: `prediction-market://markets/{venue}/{id}` (direct normalized market lookup by URI).
+  - **3 Prompts**: `find_edge`, `analyze_market_liquidity`, `audit_resolution_risk`.
+
+---
+
+## Tool Reference
+
+| Tool | Venue / Scope | What It Returns |
+|---|---|---|
+| `search_markets` | Polymarket, Kalshi, Manifold | Lean normalized market rows (server-side search recall, category/volume filters, 4 sort modes) |
+| `get_market` | Polymarket, Kalshi, Manifold | Full market metadata, implied/American/Decimal odds, CLOB token IDs, and full resolution rules |
+| `get_orderbook` | Polymarket, Kalshi, Manifold | Sorted bids/asks, midpoint, spread (bps), cumulative USD depth, imbalance ratio, microprice, and $1k effective spread |
+| `simulate_sweep` | Polymarket, Kalshi, Manifold | Live ask-book sweep: exact VWAP, price impact (bps), shares filled, max payout, and unfilled USD |
+| `get_price_history` | Polymarket Data API v2, Kalshi Candles, Manifold Bets | Recent trajectory, 1h/24h delta (bps), high/low, realized volatility (bps), and `steamFlag` |
+| `scan_opportunities` | All 3 venues | Tightest liquid spreads, Polymarket negRisk Dutch-book overround/underround anomalies, cross-venue divergences (bps), and market-making candidates |
+| `devig_odds` | Pure math | Power (Shin-equivalent) & Proportional fair probabilities, book hold %, fair odds, EV% & edge (bps) |
+| `compare_markets` | Pure math | Cross-venue or sportsbook arbitrage check, fee-adjusted ROI%, and exact USD hedge stake splits |
+| `size_kelly` | Pure math | Single-bet fractional Kelly + seeded Monte Carlo (p10/p50/p90, P(profit), p95 drawdown) **or** correlated multi-bet portfolio Kelly (`bets[]` + `correlation` + exposure cap) |
+
+---
+
+## Measured Benchmarks (`bun run bench`)
+
+Measured live on **Bun 1.4.4 (`linux/x64`)**:
+
+| Benchmark | Throughput / Latency |
+|---|---|
+| `simulate_sweep` (20-level CLOB book) | **594,354 ops/sec** (`1.68 µs/op`) |
+| `size_kelly` portfolio (5 correlated bets) | **361,103 ops/sec** (`2.77 µs/op`) |
+| `devig_odds` (Power + Proportional, 2-way) | **206,800 ops/sec** (`4.84 µs/op`) |
+| `size_kelly` Monte Carlo (500 paths × 100 bets) | **1,256 ops/sec** (`795.92 µs/op`) |
+| Live venue health (Polymarket / Manifold / Kalshi) | **38 ms** / **51 ms** / **1,506 ms** |
+| Unified 3-venue search (cold vs. warm TTL cache) | **1,508 ms** cold / **0.18 ms** warm |
 
 ---
 
@@ -26,56 +57,28 @@ bun install
 bun run build
 ```
 
-### Run over stdio (default)
 ```bash
-bun run start
+bun run start        # stdio (Cursor / Claude Desktop)
+bun run start:http   # Streamable HTTP on :3000 (/mcp, /health, /.well-known/mcp/server-card.json)
+docker compose up -d # containerized Streamable HTTP
 ```
 
-### Run over Streamable HTTP
-```bash
-bun run start:http
-# MCP endpoint: http://127.0.0.1:3000/mcp
-# Health check: http://127.0.0.1:3000/health
-```
+### MCP Client Config
 
-### Run with Docker
-```bash
-docker build -t prediction-market-mcp .
-docker run -p 3000:3000 prediction-market-mcp
-```
-
----
-
-## MCP Client Configuration
-
-### Cursor (`.cursor/mcp.json`)
+**Cursor (`.cursor/mcp.json`) / Claude Desktop:**
 ```json
 {
   "mcpServers": {
     "prediction-market": {
       "command": "bun",
       "args": ["run", "/path/to/prediction-market-mcp/dist/cli.js"],
-      "env": {
-        "LOG_LEVEL": "warn"
-      }
+      "env": { "LOG_LEVEL": "warn" }
     }
   }
 }
 ```
 
-### Claude Desktop (`claude_desktop_config.json`)
-```json
-{
-  "mcpServers": {
-    "prediction-market": {
-      "command": "bun",
-      "args": ["run", "/path/to/prediction-market-mcp/dist/cli.js"]
-    }
-  }
-}
-```
-
-### Streamable HTTP Client
+**Streamable HTTP:**
 ```json
 {
   "mcpServers": {
@@ -88,31 +91,16 @@ docker run -p 3000:3000 prediction-market-mcp
 
 ---
 
-## Tool Reference
-
-| Tool | Purpose | Key Inputs |
-|---|---|---|
-| `search_markets` | Unified live search across Polymarket & Kalshi | `venue`, `query`, `category`, `minVolume24h`, `sort`, `limit` |
-| `get_market` | Detailed single-market lookup with odds, rules & token IDs | `venue`, `id` |
-| `get_orderbook` | Live CLOB bids/asks, midpoint, spread (bps) & cumulative USD depth | `venue`, `market_id`, `outcome`, `depth` |
-| `simulate_sweep` | Live ask-book sweep returning VWAP, price impact (bps), shares & unfilled USD | `venue`, `market_id`, `side`, `usd_size` |
-| `devig_odds` | Power (Shin-equivalent) & Proportional de-vig, hold %, fair odds, EV% & edge (bps) | `odds`, `format`, `labels`, `target_market_price` |
-| `compare_markets` | Cross-venue or sportsbook arbitrage detection, fee-adjusted ROI% & exact USD hedge split | `venue_a_yes`, `venue_b_yes` or `sportsbook_odds`, `total_stake_usd` |
-| `size_kelly` | Fractional Kelly stake + seeded Monte Carlo (p10/p50/p90, P(profit), p95 max drawdown) | `bankroll_usd`, `fair_probability`, `market_price` or `odds`, `kelly_fraction` |
-
-### Resources & Prompts
-- **Resource**: `prediction-market://venues/status` — live upstream health, latency (ms), and LRU cache hit/miss stats.
-- **Prompts**: `find_edge`, `analyze_market_liquidity`, `audit_resolution_risk`.
-
----
-
-## Development & Verification
+## Verification
 
 ```bash
-bun run typecheck   # strict TypeScript check (0 errors)
-bun run build       # bundle dist/cli.js
-bun test            # unit tests + live stdio & Streamable HTTP MCP E2E tests
+bun run typecheck   # strict tsc --noEmit (0 errors)
+bun run build       # bundles dist/cli.js
+bun test            # 29 tests / 1,932 assertions (unit + mathematical invariants + live stdio & HTTP E2E)
+bun run bench       # reproduces quant & live-venue benchmarks above
 ```
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) and [CHANGELOG.md](./CHANGELOG.md).
 
 ## License
 

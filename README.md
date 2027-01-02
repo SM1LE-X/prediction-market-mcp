@@ -1,6 +1,4 @@
-<p align="center">
-  <img src="./assets/hero.svg" alt="@sm1le-x/prediction-market-mcp — Open Quant Infrastructure for Prediction Markets" width="100%" />
-</p>
+<h1 align="center">@sm1le-x/prediction-market-mcp</h1>
 
 <p align="center">
   <a href="https://github.com/SM1LE-X/prediction-market-mcp/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/SM1LE-X/prediction-market-mcp/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>

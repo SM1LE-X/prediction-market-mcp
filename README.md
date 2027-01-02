@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/SM1LE-X/prediction-market-mcp/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/SM1LE-X/prediction-market-mcp/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/version-3.0.0-10B981?style=flat-square" alt="v3.0.0" />
+  <img src="https://img.shields.io/badge/version-3.1.0-10B981?style=flat-square" alt="v3.1.0" />
   <img src="https://img.shields.io/badge/MCP-outputSchema%20%C2%B7%20Stateless-0F172A?style=flat-square" alt="MCP Stateless + outputSchema" />
   <img src="https://img.shields.io/badge/runtime-Node%2020%2B%20%7C%20Bun%20%7C%20CF%20Workers-1E293B?style=flat-square" alt="Node, Bun, CF Workers" />
   <img src="https://img.shields.io/badge/API%20keys-none%20required-10B981?style=flat-square" alt="Zero API Keys" />
@@ -17,7 +17,7 @@
   <a href="#30-second-quickstart">Quickstart</a> &nbsp;&middot;&nbsp;
   <a href="#deploy-to-cloudflare-workers">Cloudflare Workers</a> &nbsp;&middot;&nbsp;
   <a href="#real-live-output">Live Output</a> &nbsp;&middot;&nbsp;
-  <a href="#13-mcp-tools-resources--prompts">13 Tools</a> &nbsp;&middot;&nbsp;
+  <a href="#14-mcp-tools-resources--prompts">14 Tools</a> &nbsp;&middot;&nbsp;
   <a href="#evals--measured-benchmarks">Evals &amp; Benchmarks</a>
 </p>
 
@@ -37,6 +37,9 @@ node dist/cli.js --doctor
 
 # 2. Live 4-venue scan + real $2,500 executable-edge check
 node dist/cli.js --demo
+
+# 3. Capture point-in-time L2 & resolution NDJSON tape locally
+node dist/cli.js --snapshot --out ./snapshots/tape.ndjson
 
 # 3. Generate MCP client config
 node dist/cli.js --init cursor          # or: claude | windsurf | http
@@ -97,6 +100,16 @@ node dist/cli.js --http --port 3000
 
 ---
 
+## Canonical Event Ontology, Resolution-Risk Diff & Point-in-Time L2 Tape (v3.1.0)
+
+Cross-venue arbitrage dies on two hidden risks: **settlement divergence** (e.g. AP media call vs. official inauguration, intraday touch vs. daily close, 48h cutoff gaps) and **un-backfillable L2 history** (no public API lets you replay yesterday's orderbook depth).
+
+- **Deterministic Canonical Event IDs (`src/lib/ontology.ts`)**: Normalizes venue-specific titles and categories into one collision-resistant ID — `evt:<category>:<entity-slug>:<predicate>:<cutoff>:<hash6>` (e.g. `evt:crypto:bitcoin:gte-150k:2027:...`) — identical across Polymarket, Kalshi, and Limitless.
+- **Resolution-Risk Diff Engine (`resolution_risk_diff`)**: Audits settlement oracle (UMA vs. CFTC vs. on-chain), primary data source, UTC cutoff delta, trigger/boundary semantics, and void/postponement clauses to emit ONE unambiguous verdict: `IDENTICAL` (`arbSafe: true`), `TIMING_GAP` (`arbSafe: false`), or `DIVERGENCE_TRAP` (`arbSafe: false`).
+- **5-Minute Un-Backfillable Tape Pipeline (`src/snapshotter/` + `migrations/0001_init.sql`)**:
+  - **Local CLI**: `node dist/cli.js --snapshot [--out path.ndjson]` captures live L2 microstructure, fee bps, canonical IDs, and cross-venue resolution diffs into NDJSON.
+  - **Cloudflare Workers Cron**: `scheduled()` runs every 5 minutes (`*/5 * * * *`), writing raw partitioned NDJSON to **R2** (`tape/YYYY/MM/DD/HH/<timestamp>.ndjson`) and structured tables (`canonical_events`, `venue_mappings`, `l2_snapshots`, `resolution_outcomes`) to **D1**, with `GET /tape/stats` status reporting.
+
 ## Deploy to Cloudflare Workers
 
 `src/worker.ts` uses a zero-Node-dependency **stateless** Web-Standards Streamable HTTP handler (`wrangler.jsonc` included):
@@ -153,7 +166,7 @@ Scanned 260 live markets (Polymarket · Kalshi · Limitless · Manifold) in 2278
 
 ---
 
-## 13 MCP Tools, Resources & Prompts
+## 14 MCP Tools, Resources & Prompts
 
 Built on `@modelcontextprotocol/sdk@1.32.3` (MCP `2025-11-25`). **Every single tool** ships with an explicit Zod `outputSchema`, typed `structuredContent`, and `annotations`.
 

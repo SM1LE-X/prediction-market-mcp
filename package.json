@@ -1,7 +1,7 @@
 {
   "name": "@sm1le-x/prediction-market-mcp",
-  "version": "3.0.0",
-  "description": "Prediction-Market & Sports Betting MCP Server (Polymarket, Kalshi, Limitless, Manifold): exact venue fee curves, executable net edge, entity-based matching, Polymarket whale flow, CLOB microstructure, de-vig, arb, and correlated portfolio Kelly.",
+  "version": "3.1.0",
+  "description": "Prediction-Market & Sports Betting MCP Server (Polymarket, Kalshi, Limitless, Manifold): canonical event ontology, resolution-risk diff engine, point-in-time L2 tape snapshotter, exact venue fee curves, executable net edge, entity matching, whale flow, and correlated Kelly.",
   "type": "module",
   "license": "MIT",
   "publishConfig": {
@@ -29,7 +29,8 @@
     "test:evals": "bun test test/evals",
     "test:e2e": "bun test test/e2e",
     "bench": "bun run scripts/bench.ts",
-    "typecheck": "bunx tsc --noEmit"
+    "typecheck": "bunx tsc --noEmit",
+    "snapshot": "node dist/cli.js --snapshot"
   },
   "engines": {
     "node": ">=20.0.0",

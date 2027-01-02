@@ -196,7 +196,7 @@ export class LimitlessAdapter {
   constructor(private readonly http: ResilientHttpClient = new ResilientHttpClient()) {}
 
   async listActiveMarkets(limit = 40): Promise<NormalizedMarket[]> {
-    const capped = Math.min(Math.max(limit, 1), 100);
+    const capped = Math.min(Math.max(limit, 1), 25);
     return this.marketCache.getOrSet(`active:${capped}`, async () => {
       const resp = await this.http.getJson<{ data?: RawLimitlessMarket[] }>(
         `${LIMITLESS_BASE}/markets/active?limit=${capped}`

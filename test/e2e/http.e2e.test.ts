@@ -10,7 +10,7 @@ describe("MCP Stateless Streamable HTTP E2E v3.0", () => {
   beforeAll(async () => {
     server = await startHttpServer({ port: 0, hostname: "127.0.0.1" });
     const transport = new StreamableHTTPClientTransport(new URL(server.url));
-    client = new Client({ name: "e2e-http-client", version: "3.0.0" });
+    client = new Client({ name: "e2e-http-client", version: "3.1.0" });
     await client.connect(transport);
   }, 15_000);
 
@@ -19,7 +19,7 @@ describe("MCP Stateless Streamable HTTP E2E v3.0", () => {
     await server.stop();
   });
 
-  test("GET /.well-known/mcp/server-card.json & GET /health report v3.0.0 and 4 venues", async () => {
+  test("GET /.well-known/mcp/server-card.json & GET /health report v3.1.0 and 4 venues", async () => {
     const [cardRes, healthRes] = await Promise.all([
       fetch(`http://127.0.0.1:${server.port}/.well-known/mcp/server-card.json`),
       fetch(`http://127.0.0.1:${server.port}/health`),
@@ -28,15 +28,15 @@ describe("MCP Stateless Streamable HTTP E2E v3.0", () => {
     expect(healthRes.status).toBe(200);
     const card = (await cardRes.json()) as any;
     const health = (await healthRes.json()) as any;
-    expect(card.serverInfo.version).toBe("3.0.0");
-    expect(card.tools).toHaveLength(13);
+    expect(card.serverInfo.version).toBe("3.1.0");
+    expect(card.tools).toHaveLength(14);
     expect(health.mode).toBe("stateless");
     expect(health.venues.map((v: any) => v.venue).sort()).toEqual(["kalshi", "limitless", "manifold", "polymarket"]);
   }, 15_000);
 
   test("lists all 13 tools and executes fee_quote over stateless Streamable HTTP", async () => {
     const tools = await client.listTools();
-    expect(tools.tools).toHaveLength(13);
+    expect(tools.tools).toHaveLength(14);
 
     const res = await client.callTool({
       name: "fee_quote",

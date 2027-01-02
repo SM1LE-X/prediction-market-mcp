@@ -15,3 +15,8 @@ flowchart LR
   VS --> L["Limitless Exchange (Base CLOB)"]
   VS --> M["Manifold (Play-Money Sentiment)"]
 ```
+
+## v3.1.0 Compounding-Moat Layer
+- `src/lib/ontology.ts`: Pure-JS deterministic Canonical Event ID generator (`evt:<category>:<entity>:<predicate>:<cutoff>:<hash6>`), shared across `match_market`, `resolution_risk_diff`, and the tape snapshotter.
+- `src/lib/resolution-diff.ts`: Deterministic 5-dimension settlement rule diff engine (oracle, primary source, cutoff delta, trigger/boundary, void/tie handling) emitting `IDENTICAL | TIMING_GAP | DIVERGENCE_TRAP`.
+- `src/snapshotter/` + `migrations/0001_init.sql`: Point-in-time L2 microstructure & matched-pair snapshotter supporting local NDJSON (`--snapshot`) and Cloudflare Workers 5-minute `scheduled()` cron persisting to D1 + R2 (`tape/YYYY/MM/DD/HH/<ts>.ndjson`), plus `GET /tape/stats`.

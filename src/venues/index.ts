@@ -1,5 +1,6 @@
 import { ResilientHttpClient } from "../lib/http.js";
 import { evaluateMarketMatch } from "../lib/matcher.js";
+import { canonicalizeMarket } from "../lib/ontology.js";
 import { round } from "../lib/quant.js";
 import type {
   CacheStats,
@@ -45,6 +46,7 @@ export interface DutchBookAnomaly {
 }
 
 export interface CrossVenueMatch {
+  canonicalEventId?: string;
   confidence: number;
   divergenceBps: number;
   isRealMoneyArbCandidate: boolean;
@@ -222,10 +224,12 @@ export class VenueService {
     includeSentiment?: boolean;
     limit?: number;
   }): Promise<{
+    canonicalEventId: string;
     source: NormalizedMarket;
     matches: CrossVenueMatch[];
   }> {
     const source = await this.getMarket(params.venue, params.id);
+    const sourceCanonicalId = canonicalizeMarket(source).canonicalEventId;
     const otherVenues: VenueId[] = (["polymarket", "kalshi", "limitless", "manifold"] as VenueId[]).filter(
       (v) => v !== params.venue && (params.includeSentiment !== false || v !== "manifold")
     );
@@ -251,6 +255,7 @@ export class VenueService {
         if (!evalRes.matched) continue;
         const isRealMoney = source.role === "real_money" && cand.role === "real_money";
         matches.push({
+          canonicalEventId: sourceCanonicalId,
           confidence: evalRes.confidence,
           divergenceBps: evalRes.priceDivergenceBps,
           isRealMoneyArbCandidate: isRealMoney && evalRes.priceDivergenceBps >= 100,
@@ -278,6 +283,7 @@ export class VenueService {
 
     matches.sort((a, b) => b.confidence - a.confidence || b.divergenceBps - a.divergenceBps);
     return {
+      canonicalEventId: sourceCanonicalId,
       source,
       matches: matches.slice(0, params.limit ?? 5),
     };

@@ -23,7 +23,7 @@ describe("MCP stdio E2E v3.0 (spawned via Node.js dist/cli.js)", () => {
       args: [CLI_PATH],
       env: { ...process.env, LOG_LEVEL: "error" },
     });
-    client = new Client({ name: "e2e-stdio-v3", version: "3.0.0" });
+    client = new Client({ name: "e2e-stdio-v3", version: "3.1.0" });
     await client.connect(transport);
   }, 15_000);
 
@@ -39,7 +39,7 @@ describe("MCP stdio E2E v3.0 (spawned via Node.js dist/cli.js)", () => {
       client.listPrompts(),
     ]);
 
-    expect(toolsRes.tools).toHaveLength(13);
+    expect(toolsRes.tools).toHaveLength(14);
     for (const t of toolsRes.tools) {
       expect(t.outputSchema).toBeDefined();
       expect(t.annotations?.readOnlyHint).toBe(true);

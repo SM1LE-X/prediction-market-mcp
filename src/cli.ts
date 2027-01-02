@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { computeExecutableEdge } from "./lib/fees.js";
+import { captureLiveSnapshot } from "./snapshotter/index.js";
 import { logger } from "./lib/logger.js";
 import { createPredictionMarketServer, SERVER_NAME, SERVER_VERSION } from "./server.js";
 import { startHttpServer } from "./transports/http.js";
@@ -12,7 +13,9 @@ import { VenueService } from "./venues/index.js";
 type InitTarget = "cursor" | "claude" | "windsurf" | "http";
 
 interface CliConfig {
-  mode: "stdio" | "http" | "doctor" | "demo" | "init";
+  mode: "stdio" | "http" | "doctor" | "demo" | "init" | "snapshot";
+  outPath?: string;
+  snapshotLimit: number;
   port: number;
   hostname: string;
   initTarget: InitTarget;
@@ -35,6 +38,8 @@ function parseArgs(argv: string[]): CliConfig {
   let writeConfig = false;
   let showHelp = false;
   let showVersion = false;
+  let outPath: string | undefined;
+  let snapshotLimit = 5;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -42,6 +47,20 @@ function parseArgs(argv: string[]): CliConfig {
     else if (arg === "--stdio") mode = "stdio";
     else if (arg === "--doctor" || arg === "doctor") mode = "doctor";
     else if (arg === "--demo" || arg === "demo") mode = "demo";
+    else if (arg === "--snapshot" || arg === "snapshot") mode = "snapshot";
+    else if (arg === "--out") {
+      const next = argv[i + 1];
+      if (!next) throw new Error("Missing value for --out");
+      outPath = next;
+      i += 1;
+    } else if (arg === "--limit") {
+      const next = argv[i + 1];
+      if (!next || !Number.isInteger(Number(next)) || Number(next) < 1) {
+        throw new Error(`Invalid --limit value: "${next ?? ""}"`);
+      }
+      snapshotLimit = Number(next);
+      i += 1;
+    }
     else if (arg === "--init" || arg === "init") {
       mode = "init";
       const next = argv[i + 1];
@@ -71,7 +90,7 @@ function parseArgs(argv: string[]): CliConfig {
     else if (arg === "--version" || arg === "-v") showVersion = true;
   }
 
-  return { mode, port, hostname, initTarget, writeConfig, showHelp, showVersion };
+  return { mode, port, hostname, initTarget, writeConfig, showHelp, showVersion, outPath, snapshotLimit };
 }
 
 function printHelp(): void {
@@ -84,6 +103,7 @@ function printHelp(): void {
       "  prediction-market-mcp --http [--port 3000]   Start stateless Streamable HTTP server",
       "  prediction-market-mcp --doctor               Check live connectivity across all 4 venues",
       "  prediction-market-mcp --demo                 Live 4-venue scan + CLOB executable-edge demo",
+  "  prediction-market-mcp --snapshot [--out f]   Capture point-in-time L2 & resolution NDJSON tape",
       "  prediction-market-mcp --init [target]        Print MCP config (cursor | claude | windsurf | http)",
       "",
       "Options:",
@@ -223,6 +243,34 @@ function runInit(target: InitTarget, writeFlag: boolean): number {
   return 0;
 }
 
+
+async function runSnapshot(outPath?: string, orderbookLimit = 5): Promise<number> {
+  const venues = new VenueService();
+  const t0 = Date.now();
+  process.stdout.write(`Capturing live point-in-time L2 & resolution tape across Polymarket, Kalshi, Limitless...\n`);
+  const bundle = await captureLiveSnapshot(venues, { perVenueLimit: 15, orderbookLimit });
+  const dateStamp = bundle.capturedAt.slice(0, 10);
+  const target = resolve(outPath ?? `./snapshots/tape-${dateStamp}.ndjson`);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, bundle.ndjson, "utf8");
+  const elapsed = Date.now() - t0;
+
+  process.stdout.write(
+    [
+      `Captured in ${elapsed}ms -> ${target}`,
+      `  Markets scanned:   ${bundle.stats.marketsScanned}`,
+      `  Canonical events:  ${bundle.stats.canonicalEventsCount}`,
+      `  L2 books captured: ${bundle.stats.l2BooksCaptured} (${bundle.stats.venuesCaptured.join(", ") || "none"})`,
+      `  Matched pairs:     ${bundle.stats.matchedPairsCount}`,
+      `  NDJSON bytes:      ${Buffer.byteLength(bundle.ndjson, "utf8")}`,
+    ].join("\n") + "\n"
+  );
+  if (bundle.stats.warnings.length > 0) {
+    process.stdout.write(`  Warnings:          ${bundle.stats.warnings.join(" | ")}\n`);
+  }
+  return bundle.stats.l2BooksCaptured > 0 ? 0 : 1;
+}
+
 async function main(): Promise<void> {
   const config = parseArgs(process.argv.slice(2));
 
@@ -236,6 +284,7 @@ async function main(): Promise<void> {
   }
   if (config.mode === "doctor") process.exit(await runDoctor());
   if (config.mode === "demo") process.exit(await runDemo());
+  if (config.mode === "snapshot") process.exit(await runSnapshot(config.outPath, config.snapshotLimit));
   if (config.mode === "init") process.exit(runInit(config.initTarget, config.writeConfig));
 
   if (config.mode === "http") {

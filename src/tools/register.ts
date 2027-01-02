@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { computeExecutableEdge, quoteVenueFee } from "../lib/fees.js";
+import { diffResolutionRisk, type ResolutionContractSpec } from "../lib/resolution-diff.js";
 import {
   compareBinaryVenues,
   devigOdds,
@@ -60,6 +61,7 @@ const MicrostructureSchema = z.object({
 });
 
 const CrossVenueMatchSchema = z.object({
+  canonicalEventId: z.string().optional(),
   confidence: z.number(),
   divergenceBps: z.number(),
   isRealMoneyArbCandidate: z.boolean(),
@@ -106,6 +108,7 @@ export const TOOL_NAMES = [
   "fee_quote",
   "executable_edge",
   "match_market",
+  "resolution_risk_diff",
   "smart_money_flow",
   "get_price_history",
   "scan_opportunities",
@@ -432,6 +435,7 @@ export function registerTools(server: McpServer, venues: VenueService): void {
         limit: z.number().int().min(1).max(15).default(5),
       },
       outputSchema: {
+        canonicalEventId: z.string(),
         source: MarketSchema,
         matches: z.array(CrossVenueMatchSchema),
       },
@@ -928,6 +932,85 @@ export function registerTools(server: McpServer, venues: VenueService): void {
         return okResult({ mode: "single" as const, ...single });
       } catch (err) {
         return errResult("size_kelly", err);
+      }
+    }
+  );
+
+  // 14. resolution_risk_diff (NEW v3.1)
+  const ContractRefOrSpecSchema = z.object({
+    venue: VENUE_ENUM,
+    market_id: z.string().min(1).optional().describe("Live market id/slug/ticker to fetch rules from venue"),
+    question: z.string().optional().describe("Offline contract question (optional if market_id is provided)"),
+    category: z.string().optional(),
+    resolution_rules: z.string().optional(),
+    resolution_source: z.string().optional(),
+    close_time: z.string().optional().describe("ISO-8601 close/expiry timestamp"),
+  });
+
+  server.registerTool(
+    "resolution_risk_diff",
+    {
+      title: "Cross-Venue Resolution-Risk Diff",
+      description:
+        "Audits settlement authority, primary data source, cutoff delta, trigger/boundary semantics, and void rules across two contracts; returns IDENTICAL, TIMING_GAP, or DIVERGENCE_TRAP.",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      inputSchema: {
+        market_a: ContractRefOrSpecSchema,
+        market_b: ContractRefOrSpecSchema,
+      },
+      outputSchema: {
+        verdict: z.enum(["IDENTICAL", "TIMING_GAP", "DIVERGENCE_TRAP"]),
+        arbSafe: z.boolean(),
+        riskScore: z.number(),
+        canonicalEventId: z.string(),
+        canonicalEventIdB: z.string(),
+        sameCanonicalEvent: z.boolean(),
+        cutoffDeltaHours: z.number().nullable(),
+        clauses: z.array(
+          z.object({
+            dimension: z.enum(["oracle", "primary_source", "cutoff", "trigger_boundary", "void_tie_handling"]),
+            venueA: z.string(),
+            venueB: z.string(),
+            status: z.enum(["match", "warning", "conflict"]),
+            detail: z.string(),
+          })
+        ),
+        summary: z.string(),
+      },
+    },
+    async ({ market_a, market_b }) => {
+      try {
+        const resolveSpec = async (ref: z.infer<typeof ContractRefOrSpecSchema>): Promise<ResolutionContractSpec> => {
+          if (ref.market_id && !ref.question) {
+            const live = await venues.getMarket(ref.venue, ref.market_id);
+            return {
+              venue: live.venue,
+              marketId: live.id,
+              question: live.question,
+              category: live.category,
+              resolutionRules: ref.resolution_rules ?? live.resolutionRules,
+              resolutionSource: ref.resolution_source ?? live.resolutionSource,
+              closeTime: ref.close_time ?? live.closeTime,
+            };
+          }
+          if (!ref.question) {
+            throw new Error("Provide either market_id (live fetch) or question (offline spec) for both markets.");
+          }
+          return {
+            venue: ref.venue,
+            marketId: ref.market_id,
+            question: ref.question,
+            category: ref.category,
+            resolutionRules: ref.resolution_rules,
+            resolutionSource: ref.resolution_source,
+            closeTime: ref.close_time,
+          };
+        };
+
+        const [specA, specB] = await Promise.all([resolveSpec(market_a), resolveSpec(market_b)]);
+        return okResult(diffResolutionRisk(specA, specB));
+      } catch (err) {
+        return errResult("resolution_risk_diff", err);
       }
     }
   );

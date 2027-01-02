@@ -6,5 +6,24 @@
   "compatibility_flags": ["nodejs_compat"],
   "observability": {
     "enabled": true
+  },
+  // 5-minute un-backfillable point-in-time L2 & resolution snapshotter cron.
+  // POST /mcp runs statelessly with zero bindings; uncomment D1 + R2 below to persist live tape.
+  "triggers": {
+    "crons": ["*/5 * * * *"]
   }
+  // "d1_databases": [
+  //   {
+  //     "binding": "DB",
+  //     "database_name": "prediction-market-tape",
+  //     "database_id": "<your-d1-database-id>",
+  //     "migrations_dir": "migrations"
+  //   }
+  // ],
+  // "r2_buckets": [
+  //   {
+  //     "binding": "TAPE_BUCKET",
+  //     "bucket_name": "prediction-market-tape"
+  //   }
+  // ]
 }

@@ -1,4 +1,10 @@
-export type VenueId = "polymarket" | "kalshi" | "manifold";
+export type VenueId = "polymarket" | "kalshi" | "limitless" | "manifold";
+
+export type RealMoneyVenueId = "polymarket" | "kalshi" | "limitless";
+
+export type MarketCurrency = "USD" | "USDC" | "MANA_PLAY_MONEY";
+
+export type VenueRole = "real_money" | "sentiment_signal";
 
 export type MarketStatus = "open" | "closed" | "resolved" | "suspended";
 
@@ -18,9 +24,11 @@ export interface NormalizedOutcome {
 
 export interface NormalizedMarket {
   venue: VenueId;
-  /** Polymarket numeric id, Kalshi market ticker, or Manifold contract id */
+  currency: MarketCurrency;
+  role: VenueRole;
+  /** Polymarket numeric id, Kalshi market ticker, Limitless slug, or Manifold contract id */
   id: string;
-  /** Polymarket slug, Kalshi event_ticker, or Manifold slug */
+  /** Venue slug or event ticker */
   slug: string;
   question: string;
   category: string;
@@ -28,7 +36,7 @@ export interface NormalizedMarket {
   outcomes: NormalizedOutcome[];
   /** Best bid-ask spread for primary (Yes) outcome in basis points, null if unavailable */
   spreadBps: number | null;
-  /** 24-hour traded volume in USD (or play-money M$ on Manifold) */
+  /** 24-hour traded volume in venue currency */
   volume24h: number;
   /** Total cumulative volume */
   volumeTotal: number;
@@ -63,11 +71,11 @@ export interface OrderbookLevel {
 }
 
 export interface OrderbookMicrostructure {
-  /** Top-of-book & visible depth imbalance in [-1, 1]: (bidDepth - askDepth) / (bidDepth + askDepth) */
+  /** Depth imbalance in [-1, 1]: (bidDepth - askDepth) / (bidDepth + askDepth) */
   imbalanceRatio: number | null;
   /** Size-weighted mid price using top bid/ask sizes */
   microprice: number | null;
-  /** Effective round-trip spread in bps for a $1,000 market order (VWAP buy - VWAP sell) */
+  /** Effective round-trip spread in bps for a $1,000 market order */
   effectiveSpread1kBps: number | null;
   /** Book type: true CLOB vs synthetic CPMM curve */
   bookType: "clob" | "cpmm_synthetic";
@@ -75,13 +83,13 @@ export interface OrderbookMicrostructure {
 
 export interface NormalizedOrderbook {
   venue: VenueId;
+  currency: MarketCurrency;
+  role: VenueRole;
   marketId: string;
   outcome: "yes" | "no";
   tokenId?: string;
   timestamp: string;
-  /** Sorted descending by price (highest bid first) */
   bids: OrderbookLevel[];
-  /** Sorted ascending by price (lowest ask first) */
   asks: OrderbookLevel[];
   bestBid: number | null;
   bestAsk: number | null;
@@ -108,14 +116,46 @@ export interface PriceHistorySummary {
   low: number | null;
   delta1hBps: number | null;
   delta24hBps: number | null;
-  /** Period-to-period realized volatility (std dev of price changes in bps) */
   realizedVolBps: number | null;
   steamFlag: "bullish_steam" | "bearish_steam" | "stable";
   points: PriceHistoryPoint[];
 }
 
+export interface SmartMoneyFlowSummary {
+  venue: "polymarket";
+  marketId: string;
+  conditionId: string;
+  question: string;
+  recentTradeCount: number;
+  largeTradeThresholdUsd: number;
+  largeTrades: Array<{
+    wallet: string;
+    side: string;
+    outcome: string;
+    price: number;
+    sizeShares: number;
+    notionalUsd: number;
+    timestamp: string;
+  }>;
+  netFlowDirection: "bullish_yes" | "bearish_no" | "balanced";
+  yesBuyVolumeUsd: number;
+  noBuyVolumeUsd: number;
+  topHolders: Array<{
+    outcomeIndex: number;
+    tokenId: string;
+    topHolderSharePct: number | null;
+    holders: Array<{
+      wallet: string;
+      name: string | null;
+      amountShares: number;
+    }>;
+  }>;
+}
+
 export interface VenueHealth {
   venue: VenueId;
+  role: VenueRole;
+  currency: MarketCurrency;
   ok: boolean;
   latencyMs: number;
   endpoint: string;

@@ -3,8 +3,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { computeExecutableEdge } from "./lib/fees.js";
 import { logger } from "./lib/logger.js";
-import { simulateOrderbookSweep } from "./lib/quant.js";
 import { createPredictionMarketServer, SERVER_NAME, SERVER_VERSION } from "./server.js";
 import { startHttpServer } from "./transports/http.js";
 import { VenueService } from "./venues/index.js";
@@ -38,15 +38,11 @@ function parseArgs(argv: string[]): CliConfig {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--http") {
-      mode = "http";
-    } else if (arg === "--stdio") {
-      mode = "stdio";
-    } else if (arg === "--doctor" || arg === "doctor") {
-      mode = "doctor";
-    } else if (arg === "--demo" || arg === "demo") {
-      mode = "demo";
-    } else if (arg === "--init" || arg === "init") {
+    if (arg === "--http") mode = "http";
+    else if (arg === "--stdio") mode = "stdio";
+    else if (arg === "--doctor" || arg === "doctor") mode = "doctor";
+    else if (arg === "--demo" || arg === "demo") mode = "demo";
+    else if (arg === "--init" || arg === "init") {
       mode = "init";
       const next = argv[i + 1];
       if (next && !next.startsWith("-")) {
@@ -58,9 +54,8 @@ function parseArgs(argv: string[]): CliConfig {
           throw new Error(`Unknown --init target "${next}". Expected: cursor | claude | windsurf | http`);
         }
       }
-    } else if (arg === "--write") {
-      writeConfig = true;
-    } else if (arg === "--port" || arg === "-p") {
+    } else if (arg === "--write") writeConfig = true;
+    else if (arg === "--port" || arg === "-p") {
       const next = argv[i + 1];
       if (!next || !Number.isInteger(Number(next)) || Number(next) < 0 || Number(next) > 65535) {
         throw new Error(`Invalid --port value: "${next ?? ""}"`);
@@ -72,11 +67,8 @@ function parseArgs(argv: string[]): CliConfig {
       if (!next) throw new Error("Missing value for --host");
       hostname = next;
       i += 1;
-    } else if (arg === "--help" || arg === "-h") {
-      showHelp = true;
-    } else if (arg === "--version" || arg === "-v") {
-      showVersion = true;
-    }
+    } else if (arg === "--help" || arg === "-h") showHelp = true;
+    else if (arg === "--version" || arg === "-v") showVersion = true;
   }
 
   return { mode, port, hostname, initTarget, writeConfig, showHelp, showVersion };
@@ -85,19 +77,19 @@ function parseArgs(argv: string[]): CliConfig {
 function printHelp(): void {
   process.stderr.write(
     [
-      `${SERVER_NAME} v${SERVER_VERSION} (${runtimeLabel()})`,
+      `@sm1le-x/${SERVER_NAME} v${SERVER_VERSION} (${runtimeLabel()})`,
       "",
       "Usage:",
       "  prediction-market-mcp                        Start MCP server over stdio (default)",
-      "  prediction-market-mcp --http [--port 3000]   Start Streamable HTTP server (/mcp, /health, server-card)",
-      "  prediction-market-mcp --doctor               Check live connectivity & latency across all 3 venues",
-      "  prediction-market-mcp --demo                 Run a live 5-second market, CLOB sweep & scanner demo",
-      "  prediction-market-mcp --init [target]        Print MCP client config (cursor | claude | windsurf | http)",
+      "  prediction-market-mcp --http [--port 3000]   Start stateless Streamable HTTP server",
+      "  prediction-market-mcp --doctor               Check live connectivity across all 4 venues",
+      "  prediction-market-mcp --demo                 Live 4-venue scan + CLOB executable-edge demo",
+      "  prediction-market-mcp --init [target]        Print MCP config (cursor | claude | windsurf | http)",
       "",
       "Options:",
       "  -p, --port <number>   HTTP listen port (default: 3000 or $PORT)",
       "  --host <address>      HTTP bind host (default: 0.0.0.0 or $HOST)",
-      "  --write               With --init cursor, write .cursor/mcp.json in current directory",
+      "  --write               With --init cursor, write .cursor/mcp.json",
       "  -v, --version         Print version",
       "  -h, --help            Show this help",
       "",
@@ -112,20 +104,21 @@ async function runDoctor(): Promise<number> {
   const totalMs = Math.round(performance.now() - t0);
 
   const lines = [
-    `${SERVER_NAME} v${SERVER_VERSION} — doctor (${runtimeLabel()})`,
-    "─".repeat(62),
+    `@sm1le-x/${SERVER_NAME} v${SERVER_VERSION} — doctor (${runtimeLabel()})`,
+    "─".repeat(74),
   ];
 
   let allOk = true;
   for (const v of venues) {
     if (!v.ok) allOk = false;
     const badge = v.ok ? "OK  " : "FAIL";
-    const name = v.venue.padEnd(12);
+    const name = v.venue.padEnd(11);
+    const role = (v.role === "real_money" ? v.currency : "PLAY-MONEY").padEnd(10);
     const lat = `${v.latencyMs}ms`.padStart(6);
-    lines.push(`  [${badge}] ${name} ${lat}  ${v.ok ? v.endpoint : v.error}`);
+    lines.push(`  [${badge}] ${name} ${role} ${lat}  ${v.ok ? v.endpoint : v.error}`);
   }
-  lines.push("─".repeat(62));
-  lines.push(`  Result: ${allOk ? "All 3 live venues healthy" : "One or more venues degraded"} (${totalMs}ms total)`);
+  lines.push("─".repeat(74));
+  lines.push(`  Result: ${allOk ? "All 4 live venues healthy (3 real-money + 1 sentiment)" : "One or more venues degraded"} (${totalMs}ms)`);
   process.stdout.write(lines.join("\n") + "\n");
   return allOk ? 0 : 1;
 }
@@ -134,15 +127,17 @@ async function runDemo(): Promise<number> {
   const svc = new VenueService();
   const t0 = performance.now();
 
-  process.stdout.write(`${SERVER_NAME} v${SERVER_VERSION} — live 3-venue showcase (${runtimeLabel()})\n`);
-  process.stdout.write("─".repeat(74) + "\n");
+  process.stdout.write(`@sm1le-x/${SERVER_NAME} v${SERVER_VERSION} — live 4-venue showcase (${runtimeLabel()})\n`);
+  process.stdout.write("─".repeat(78) + "\n");
 
   const scan = await svc.scanOpportunities({ limit: 3 });
-  process.stdout.write(`Scanned ${scan.marketsScanned} live markets across Polymarket, Kalshi & Manifold in ${Math.round(performance.now() - t0)}ms\n\n`);
+  process.stdout.write(
+    `Scanned ${scan.marketsScanned} live markets (Polymarket · Kalshi · Limitless · Manifold) in ${Math.round(performance.now() - t0)}ms\n\n`
+  );
 
-  process.stdout.write("1. Tightest Liquid Markets:\n");
+  process.stdout.write("1. Tightest Real-Money Spreads:\n");
   for (const m of scan.tightestSpreads.slice(0, 3)) {
-    const q = m.question.length > 52 ? m.question.slice(0, 49) + "..." : m.question;
+    const q = m.question.length > 50 ? m.question.slice(0, 47) + "..." : m.question;
     process.stdout.write(
       `   [${m.venue.padEnd(10)}] ${(m.yesPrice * 100).toFixed(1).padStart(5)}c | ${String(m.spreadBps).padStart(3)} bps | 24h $${Math.round(m.volume24h).toLocaleString().padStart(9)} | ${q}\n`
     );
@@ -151,13 +146,22 @@ async function runDemo(): Promise<number> {
   const pick = scan.tightestSpreads.find((m) => m.venue === "polymarket");
   if (pick) {
     const book = await svc.getOrderbook("polymarket", pick.id, "yes");
-    const sweep = simulateOrderbookSweep(book.asks, 2500);
-    process.stdout.write(`\n2. Live CLOB $2,500 Sweep (${pick.venue} #${pick.id}):\n`);
+    const hypotheticalFair = Math.min(0.95, (book.bestAsk ?? pick.yesPrice) + 0.03);
+    const edge = computeExecutableEdge({
+      venue: "polymarket",
+      marketId: pick.id,
+      category: "Politics",
+      side: "buy_yes",
+      asks: book.asks,
+      fairProbability: hypotheticalFair,
+      usdSize: 2500,
+    });
+    process.stdout.write(`\n2. Live Executable-Edge Check (polymarket #${pick.id}, $2,500 clip @ +300 bps thesis):\n`);
     process.stdout.write(
-      `   Best Bid/Ask: ${book.bestBid ?? "-"} / ${book.bestAsk ?? "-"} | Microprice: ${book.microstructure.microprice ?? "-"} | Imbalance: ${book.microstructure.imbalanceRatio ?? "-"}\n`
+      `   Best Bid/Ask: ${book.bestBid ?? "-"} / ${book.bestAsk ?? "-"} | Microprice: ${book.microstructure.microprice ?? "-"} | $1k Eff Spread: ${book.microstructure.effectiveSpread1kBps ?? "-"} bps\n`
     );
     process.stdout.write(
-      `   $2,500 Sweep: VWAP ${sweep.vwapPrice ?? "-"} | Impact: +${sweep.priceImpactBps ?? 0} bps | Shares: ${sweep.sharesFilled} | Unfilled: $${sweep.unfilledUsd}\n`
+      `   VWAP: ${edge.vwapFill} | Slippage: +${edge.slippageBps} bps | Fee: $${edge.feeUsd} (${edge.feeBps} bps) | Net Edge: +${edge.netEdgeAfterFeesAndSlippageBps} bps | Max Depth: $${edge.maxExecutableUsd}\n`
     );
   }
 
@@ -171,8 +175,8 @@ async function runDemo(): Promise<number> {
     }
   }
 
-  process.stdout.write("─".repeat(74) + "\n");
-  process.stdout.write("Ready for MCP clients. Run `--init cursor` or `--init claude` for config.\n");
+  process.stdout.write("─".repeat(78) + "\n");
+  process.stdout.write("13 MCP tools ready. Run `--init cursor` or `npx wrangler deploy` for Cloudflare Workers.\n");
   return 0;
 }
 
@@ -186,9 +190,7 @@ function runInit(target: InitTarget, writeFlag: boolean): number {
     target === "http"
       ? {
           mcpServers: {
-            "prediction-market": {
-              url: "http://127.0.0.1:3000/mcp",
-            },
+            "prediction-market": { url: "http://127.0.0.1:3000/mcp" },
           },
         }
       : {
@@ -196,9 +198,7 @@ function runInit(target: InitTarget, writeFlag: boolean): number {
             "prediction-market": {
               command: "node",
               args: [cliEntry],
-              env: {
-                LOG_LEVEL: "warn",
-              },
+              env: { LOG_LEVEL: "warn" },
             },
           },
         };
@@ -227,22 +227,16 @@ async function main(): Promise<void> {
   const config = parseArgs(process.argv.slice(2));
 
   if (config.showVersion) {
-    process.stdout.write(`${SERVER_NAME} ${SERVER_VERSION}\n`);
+    process.stdout.write(`@sm1le-x/${SERVER_NAME} ${SERVER_VERSION}\n`);
     process.exit(0);
   }
   if (config.showHelp) {
     printHelp();
     process.exit(0);
   }
-  if (config.mode === "doctor") {
-    process.exit(await runDoctor());
-  }
-  if (config.mode === "demo") {
-    process.exit(await runDemo());
-  }
-  if (config.mode === "init") {
-    process.exit(runInit(config.initTarget, config.writeConfig));
-  }
+  if (config.mode === "doctor") process.exit(await runDoctor());
+  if (config.mode === "demo") process.exit(await runDemo());
+  if (config.mode === "init") process.exit(runInit(config.initTarget, config.writeConfig));
 
   if (config.mode === "http") {
     const running = await startHttpServer({ port: config.port, hostname: config.hostname });
@@ -256,7 +250,6 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Default: stdio transport
   const { server } = createPredictionMarketServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
@@ -275,8 +268,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  logger.error("fatal_startup_error", {
-    error: err instanceof Error ? err.message : String(err),
-  });
+  logger.error("fatal_startup_error", { error: err instanceof Error ? err.message : String(err) });
   process.exit(1);
 });

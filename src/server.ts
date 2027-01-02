@@ -5,7 +5,7 @@ import { registerTools } from "./tools/register.js";
 import { VenueService } from "./venues/index.js";
 
 export const SERVER_NAME = "prediction-market-mcp";
-export const SERVER_VERSION = "2.1.0";
+export const SERVER_VERSION = "3.0.0";
 
 export interface CreateServerOptions {
   venues?: VenueService;

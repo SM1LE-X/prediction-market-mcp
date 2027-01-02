@@ -16,6 +16,7 @@ import type {
   OrderbookLevel,
   PriceHistoryPoint,
   PriceHistorySummary,
+  SmartMoneyFlowSummary,
   VenueHealth,
 } from "../types.js";
 
@@ -70,6 +71,28 @@ export interface RawPolymarketBook {
 
 interface RawDataApiHistoryResponse {
   data?: Array<{ timestamp: number; price: number; resolution_seconds?: number }>;
+}
+
+interface RawDataApiTrade {
+  proxy_wallet: string;
+  side: string;
+  token_id: string;
+  condition_id: string;
+  size: number;
+  price: number;
+  timestamp: number;
+  outcome?: string;
+}
+
+interface RawDataApiHoldersGroup {
+  token_id: string;
+  holders: Array<{
+    proxy_wallet: string;
+    name?: string;
+    pseudonym?: string;
+    amount: number;
+    outcome_index: number;
+  }>;
 }
 
 function parseJsonArray(input: string | string[] | undefined): string[] {
@@ -146,6 +169,8 @@ export function normalizePolymarketMarket(raw: RawPolymarketMarket, includeRules
 
   return {
     venue: "polymarket",
+    currency: "USDC",
+    role: "real_money",
     id: String(raw.id),
     slug,
     question: raw.question ?? slug,
@@ -216,6 +241,8 @@ export function normalizePolymarketOrderbook(
 
   return {
     venue: "polymarket",
+    currency: "USDC",
+    role: "real_money",
     marketId,
     outcome,
     tokenId,
@@ -265,7 +292,7 @@ export class PolymarketAdapter {
             }
           }
         } catch {
-          // fallback silently to top-active list
+          // fallback to top-active list
         }
       }
 
@@ -359,6 +386,100 @@ export class PolymarketAdapter {
     };
   }
 
+  /**
+   * Live Polymarket Data API v2 smart-money / whale flow & top holder concentration.
+   */
+  async getSmartMoneyFlow(
+    idOrSlug: string,
+    minTradeUsd = 250
+  ): Promise<SmartMoneyFlowSummary> {
+    const market = await this.getMarket(idOrSlug);
+    const conditionId = market.venueMeta?.conditionId;
+    if (!conditionId) {
+      throw new Error(`Polymarket market "${idOrSlug}" has no conditionId for Data API v2 lookup`);
+    }
+
+    const yesTokenId = market.venueMeta?.clobTokenIds?.[0];
+    const [tradesRes, holdersRes] = await Promise.allSettled([
+      this.http.getJson<{ data?: RawDataApiTrade[] }>(
+        `${DATA_API_BASE}/v2/trades?condition_id=${encodeURIComponent(conditionId)}&limit=50`
+      ),
+      this.http.getJson<{ data?: RawDataApiHoldersGroup[] }>(
+        `${DATA_API_BASE}/v2/holders?condition_id=${encodeURIComponent(conditionId)}&limit=8`
+      ),
+    ]);
+
+    const trades = tradesRes.status === "fulfilled" ? (tradesRes.value.data ?? []) : [];
+    const holderGroups = holdersRes.status === "fulfilled" ? (holdersRes.value.data ?? []) : [];
+
+    let yesBuyVolumeUsd = 0;
+    let noBuyVolumeUsd = 0;
+    const largeTrades: SmartMoneyFlowSummary["largeTrades"] = [];
+
+    for (const t of trades) {
+      const notional = t.size * t.price;
+      const isYesToken = yesTokenId ? t.token_id === yesTokenId : (t.outcome ?? "").toLowerCase() === "yes";
+      const sideUpper = (t.side ?? "").toUpperCase();
+
+      if ((isYesToken && sideUpper === "BUY") || (!isYesToken && sideUpper === "SELL")) {
+        yesBuyVolumeUsd += notional;
+      } else {
+        noBuyVolumeUsd += notional;
+      }
+
+      if (notional >= minTradeUsd) {
+        largeTrades.push({
+          wallet: t.proxy_wallet,
+          side: sideUpper,
+          outcome: isYesToken ? "YES" : "NO",
+          price: round(t.price, 6),
+          sizeShares: round(t.size, 2),
+          notionalUsd: round(notional, 2),
+          timestamp: new Date(t.timestamp * 1000).toISOString(),
+        });
+      }
+    }
+
+    largeTrades.sort((a, b) => b.notionalUsd - a.notionalUsd);
+
+    const totalFlow = yesBuyVolumeUsd + noBuyVolumeUsd;
+    let netFlowDirection: SmartMoneyFlowSummary["netFlowDirection"] = "balanced";
+    if (totalFlow > 0) {
+      const ratio = (yesBuyVolumeUsd - noBuyVolumeUsd) / totalFlow;
+      if (ratio >= 0.2) netFlowDirection = "bullish_yes";
+      else if (ratio <= -0.2) netFlowDirection = "bearish_no";
+    }
+
+    const topHolders: SmartMoneyFlowSummary["topHolders"] = holderGroups.map((g) => {
+      const sumAmt = g.holders.reduce((a, h) => a + (h.amount ?? 0), 0);
+      const topAmt = g.holders[0]?.amount ?? 0;
+      return {
+        outcomeIndex: g.holders[0]?.outcome_index ?? 0,
+        tokenId: g.token_id,
+        topHolderSharePct: sumAmt > 0 ? round((topAmt / sumAmt) * 100, 2) : null,
+        holders: g.holders.slice(0, 5).map((h) => ({
+          wallet: h.proxy_wallet,
+          name: h.name || h.pseudonym || null,
+          amountShares: round(h.amount, 2),
+        })),
+      };
+    });
+
+    return {
+      venue: "polymarket",
+      marketId: market.id,
+      conditionId,
+      question: market.question,
+      recentTradeCount: trades.length,
+      largeTradeThresholdUsd: minTradeUsd,
+      largeTrades: largeTrades.slice(0, 12),
+      netFlowDirection,
+      yesBuyVolumeUsd: round(yesBuyVolumeUsd, 2),
+      noBuyVolumeUsd: round(noBuyVolumeUsd, 2),
+      topHolders,
+    };
+  }
+
   async health(): Promise<VenueHealth> {
     const endpoint = `${GAMMA_BASE}/markets?active=true&closed=false&limit=1`;
     const started = performance.now();
@@ -366,6 +487,8 @@ export class PolymarketAdapter {
       await this.http.getJson<unknown>(endpoint);
       return {
         venue: "polymarket",
+        role: "real_money",
+        currency: "USDC",
         ok: true,
         latencyMs: Math.round(performance.now() - started),
         endpoint,
@@ -374,6 +497,8 @@ export class PolymarketAdapter {
     } catch (err) {
       return {
         venue: "polymarket",
+        role: "real_money",
+        currency: "USDC",
         ok: false,
         latencyMs: Math.round(performance.now() - started),
         endpoint,

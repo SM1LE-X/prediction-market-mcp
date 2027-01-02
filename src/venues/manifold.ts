@@ -72,12 +72,13 @@ export function normalizeManifoldMarket(raw: RawManifoldMarket, includeRules = f
 
   const poolYes = raw.pool?.YES ?? 0;
   const poolNo = raw.pool?.NO ?? 0;
-  // Approximate effective spread on CPMM for a small trade
   const liq = raw.totalLiquidity ?? 0;
   const approxSpreadBps = liq > 0 ? Math.max(20, Math.min(500, Math.round((500 / Math.max(liq, 50)) * 100))) : null;
 
   return {
     venue: "manifold",
+    currency: "MANA_PLAY_MONEY",
+    role: "sentiment_signal",
     id: raw.id,
     slug: raw.slug ?? raw.id,
     question: raw.question,
@@ -106,7 +107,7 @@ export function normalizeManifoldMarket(raw: RawManifoldMarket, includeRules = f
     volumeTotal: round(raw.volume ?? 0, 2),
     liquidity: round(liq, 2),
     closeTime: raw.closeTime ? new Date(raw.closeTime).toISOString() : null,
-    resolutionSource: "Manifold Creator / Community Resolution",
+    resolutionSource: "Manifold Creator / Community Resolution (Play-Money Sentiment)",
     ...(includeRules ? { resolutionRules: raw.textDescription?.trim() || null } : {}),
     url: raw.url ?? `https://manifold.markets/market/${raw.slug ?? raw.id}`,
     venueMeta: {
@@ -115,10 +116,6 @@ export function normalizeManifoldMarket(raw: RawManifoldMarket, includeRules = f
   };
 }
 
-/**
- * Synthesize an orderbook ladder from a Manifold CPMM pool (x * y = k approximation)
- * so agents can inspect slippage & microstructure uniformly across CLOB and AMM venues.
- */
 export function buildSyntheticManifoldOrderbook(
   market: NormalizedMarket,
   outcome: "yes" | "no" = "yes"
@@ -167,6 +164,8 @@ export function buildSyntheticManifoldOrderbook(
 
   return {
     venue: "manifold",
+    currency: "MANA_PLAY_MONEY",
+    role: "sentiment_signal",
     marketId: market.id,
     outcome,
     tokenId: `${market.id}:${outcome}`,
@@ -257,6 +256,8 @@ export class ManifoldAdapter {
       await this.http.getJson<unknown>(endpoint);
       return {
         venue: "manifold",
+        role: "sentiment_signal",
+        currency: "MANA_PLAY_MONEY",
         ok: true,
         latencyMs: Math.round(performance.now() - started),
         endpoint,
@@ -265,6 +266,8 @@ export class ManifoldAdapter {
     } catch (err) {
       return {
         venue: "manifold",
+        role: "sentiment_signal",
+        currency: "MANA_PLAY_MONEY",
         ok: false,
         latencyMs: Math.round(performance.now() - started),
         endpoint,

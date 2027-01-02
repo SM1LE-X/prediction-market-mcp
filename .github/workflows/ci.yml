@@ -22,11 +22,11 @@ jobs:
       - name: Typecheck (strict)
         run: bun run typecheck
 
-      - name: Unit & invariant tests
-        run: bun run test:unit
+      - name: Unit, invariant & eval suites
+        run: bun run test:unit && bun run test:evals
 
-      - name: Build CLI bundle
+      - name: Build universal Node/Bun CLI bundle
         run: bun run build
 
-      - name: Verify built CLI responds to --version
-        run: bun run dist/cli.js --version
+      - name: Verify built CLI under Node.js
+        run: node dist/cli.js --version

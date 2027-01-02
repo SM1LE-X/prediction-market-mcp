@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { computeExecutableEdge, quoteVenueFee } from "../lib/fees.js";
 import {
   compareBinaryVenues,
   devigOdds,
@@ -10,16 +11,81 @@ import {
 } from "../lib/quant.js";
 import type { VenueService } from "../venues/index.js";
 
-const VENUE_ENUM = z.enum(["polymarket", "kalshi", "manifold"]);
+const VENUE_ENUM = z.enum(["polymarket", "kalshi", "limitless", "manifold"]);
+const CURRENCY_ENUM = z.enum(["USD", "USDC", "MANA_PLAY_MONEY"]);
+const ROLE_ENUM = z.enum(["real_money", "sentiment_signal"]);
+
+const OutcomeSchema = z.object({
+  name: z.string(),
+  price: z.number(),
+  cents: z.number(),
+  americanOdds: z.number().nullable(),
+  decimalOdds: z.number().nullable(),
+  tokenId: z.string().optional(),
+});
+
+const MarketSchema = z.object({
+  venue: VENUE_ENUM,
+  currency: CURRENCY_ENUM,
+  role: ROLE_ENUM,
+  id: z.string(),
+  slug: z.string(),
+  question: z.string(),
+  category: z.string(),
+  status: z.enum(["open", "closed", "resolved", "suspended"]),
+  outcomes: z.array(OutcomeSchema),
+  spreadBps: z.number().nullable(),
+  volume24h: z.number(),
+  volumeTotal: z.number(),
+  liquidity: z.number(),
+  closeTime: z.string().nullable(),
+  resolutionSource: z.string().nullable(),
+  resolutionRules: z.string().nullable().optional(),
+  url: z.string(),
+  venueMeta: z.record(z.string(), z.unknown()).optional(),
+});
+
+const OrderbookLevelSchema = z.object({
+  price: z.number(),
+  size: z.number(),
+  notionalUsd: z.number(),
+  cumulativeUsd: z.number(),
+});
+
+const MicrostructureSchema = z.object({
+  imbalanceRatio: z.number().nullable(),
+  microprice: z.number().nullable(),
+  effectiveSpread1kBps: z.number().nullable(),
+  bookType: z.enum(["clob", "cpmm_synthetic"]),
+});
+
+const CrossVenueMatchSchema = z.object({
+  confidence: z.number(),
+  divergenceBps: z.number(),
+  isRealMoneyArbCandidate: z.boolean(),
+  matchReasons: z.array(z.string()),
+  resolutionRiskWarning: z.string().optional(),
+  marketA: z.object({
+    venue: VENUE_ENUM,
+    role: z.string(),
+    id: z.string(),
+    question: z.string(),
+    yesPrice: z.number(),
+    liquidity: z.number(),
+  }),
+  marketB: z.object({
+    venue: VENUE_ENUM,
+    role: z.string(),
+    id: z.string(),
+    question: z.string(),
+    yesPrice: z.number(),
+    liquidity: z.number(),
+  }),
+});
 
 function okResult<T extends object>(data: T) {
   return {
-    content: [
-      {
-        type: "text" as const,
-        text: JSON.stringify(data),
-      },
-    ],
+    content: [{ type: "text" as const, text: JSON.stringify(data) }],
     structuredContent: data as Record<string, unknown>,
   };
 }
@@ -28,12 +94,7 @@ function errResult(tool: string, error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   return {
     isError: true as const,
-    content: [
-      {
-        type: "text" as const,
-        text: JSON.stringify({ error: message, tool }),
-      },
-    ],
+    content: [{ type: "text" as const, text: JSON.stringify({ error: message, tool }) }],
   };
 }
 
@@ -42,6 +103,10 @@ export const TOOL_NAMES = [
   "get_market",
   "get_orderbook",
   "simulate_sweep",
+  "fee_quote",
+  "executable_edge",
+  "match_market",
+  "smart_money_flow",
   "get_price_history",
   "scan_opportunities",
   "devig_odds",
@@ -56,24 +121,26 @@ export function registerTools(server: McpServer, venues: VenueService): void {
     {
       title: "Search Prediction Markets",
       description:
-        "Unified live search across Polymarket, Kalshi, and Manifold active markets with server-side query recall, category filter, minimum 24h volume, and lean context-friendly payloads.",
+        "Live unified search across Polymarket, Kalshi, Limitless (real-money) and Manifold (play-money sentiment) with category/volume filters and lean payloads.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       inputSchema: {
-        venue: z.enum(["all", "polymarket", "kalshi", "manifold"]).default("all").describe("Venue scope to query"),
-        query: z.string().optional().describe("Keyword search across question, slug, ticker, and category"),
-        category: z.string().optional().describe("Filter by category substring (e.g. Sports, Crypto, Politics, Tech)"),
-        minVolume24h: z.number().min(0).optional().describe("Minimum 24-hour volume"),
-        sort: z
-          .enum(["volume24h", "liquidity", "spread", "closing_soon"])
-          .default("volume24h")
-          .describe("Result ordering"),
-        limit: z.number().int().min(1).max(100).default(15).describe("Maximum markets to return (1-100)"),
+        venue: z.enum(["all", "real_money", "polymarket", "kalshi", "limitless", "manifold"]).default("all"),
+        query: z.string().optional(),
+        category: z.string().optional(),
+        minVolume24h: z.number().min(0).optional(),
+        sort: z.enum(["volume24h", "liquidity", "spread", "closing_soon"]).default("volume24h"),
+        limit: z.number().int().min(1).max(100).default(15),
+      },
+      outputSchema: {
+        count: z.number(),
+        venuesQueried: z.array(VENUE_ENUM),
+        warnings: z.array(z.string()),
+        markets: z.array(MarketSchema),
       },
     },
     async (args) => {
       try {
-        const result = await venues.searchMarkets(args);
-        return okResult(result);
+        return okResult(await venues.searchMarkets(args));
       } catch (err) {
         return errResult("search_markets", err);
       }
@@ -84,19 +151,19 @@ export function registerTools(server: McpServer, venues: VenueService): void {
   server.registerTool(
     "get_market",
     {
-      title: "Get Single Market Details",
+      title: "Get Market Detail",
       description:
-        "Fetch full live market metadata for a single Polymarket (numeric id/slug), Kalshi (ticker), or Manifold (id/slug) contract including outcomes, implied probabilities, American/Decimal odds, full resolution rules, and CLOB token IDs.",
+        "Fetch full normalized live market metadata, odds, CLOB token IDs, currency/role, and full resolution rules for one contract.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       inputSchema: {
-        venue: VENUE_ENUM.describe("Target prediction market venue"),
-        id: z.string().min(1).describe("Polymarket id/slug, Kalshi ticker (e.g. KXELONMARS-99), or Manifold id/slug"),
+        venue: VENUE_ENUM,
+        id: z.string().min(1).describe("Polymarket id/slug, Kalshi ticker, Limitless slug, or Manifold id/slug"),
       },
+      outputSchema: MarketSchema.shape,
     },
     async ({ venue, id }) => {
       try {
-        const market = await venues.getMarket(venue, id);
-        return okResult(market);
+        return okResult(await venues.getMarket(venue, id));
       } catch (err) {
         return errResult("get_market", err);
       }
@@ -109,16 +176,33 @@ export function registerTools(server: McpServer, venues: VenueService): void {
     {
       title: "Get Live Orderbook & Microstructure",
       description:
-        "Fetch live CLOB depth (Polymarket/Kalshi) or synthetic CPMM depth (Manifold) with bids/asks, midpoint, spread (bps), cumulative USD depth, and microstructure metrics (orderbook imbalance ratio, size-weighted microprice, effective $1k spread).",
+        "Live L2 bids/asks, midpoint, spread (bps), cumulative USD depth, imbalance ratio, microprice, and $1k effective spread.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       inputSchema: {
-        venue: VENUE_ENUM.describe("Target prediction market venue"),
-        market_id: z
-          .string()
-          .min(1)
-          .describe("Polymarket token_id/id/slug, Kalshi ticker, or Manifold id/slug"),
-        outcome: z.enum(["yes", "no"]).default("yes").describe("Which binary outcome side to inspect"),
-        depth: z.number().int().min(1).max(50).default(15).describe("Maximum price levels per side (1-50)"),
+        venue: VENUE_ENUM,
+        market_id: z.string().min(1),
+        outcome: z.enum(["yes", "no"]).default("yes"),
+        depth: z.number().int().min(1).max(50).default(15),
+      },
+      outputSchema: {
+        venue: VENUE_ENUM,
+        currency: CURRENCY_ENUM,
+        role: ROLE_ENUM,
+        marketId: z.string(),
+        outcome: z.enum(["yes", "no"]),
+        tokenId: z.string().optional(),
+        timestamp: z.string(),
+        bids: z.array(OrderbookLevelSchema),
+        asks: z.array(OrderbookLevelSchema),
+        bestBid: z.number().nullable(),
+        bestAsk: z.number().nullable(),
+        midpoint: z.number().nullable(),
+        spreadBps: z.number().nullable(),
+        totalBidDepthUsd: z.number(),
+        totalAskDepthUsd: z.number(),
+        microstructure: MicrostructureSchema,
+        totalBidLevels: z.number(),
+        totalAskLevels: z.number(),
       },
     },
     async ({ venue, market_id, outcome, depth }) => {
@@ -143,13 +227,43 @@ export function registerTools(server: McpServer, venues: VenueService): void {
     {
       title: "Simulate Live Orderbook Sweep",
       description:
-        "Sweeps live ask liquidity for a Polymarket, Kalshi, or Manifold contract with a USD notional budget, returning exact VWAP fill price, price impact (bps), shares filled, max payout, and unfilled USD.",
+        "Sweeps live ask depth for a USD budget, returning exact VWAP fill price, price impact (bps), shares filled, max payout, and unfilled USD.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       inputSchema: {
-        venue: VENUE_ENUM.describe("Target prediction market venue"),
-        market_id: z.string().min(1).describe("Polymarket token_id/id/slug, Kalshi ticker, or Manifold id/slug"),
-        side: z.enum(["buy_yes", "buy_no"]).describe("Side to buy by sweeping ask liquidity"),
-        usd_size: z.number().positive().max(10_000_000).describe("Order size in USD to simulate sweeping"),
+        venue: VENUE_ENUM,
+        market_id: z.string().min(1),
+        side: z.enum(["buy_yes", "buy_no"]),
+        usd_size: z.number().positive().max(10_000_000),
+      },
+      outputSchema: {
+        venue: VENUE_ENUM,
+        marketId: z.string(),
+        tokenId: z.string().optional(),
+        side: z.enum(["buy_yes", "buy_no"]),
+        bookSnapshot: z.object({
+          timestamp: z.string(),
+          bestBid: z.number().nullable(),
+          bestAsk: z.number().nullable(),
+          midpoint: z.number().nullable(),
+          spreadBps: z.number().nullable(),
+          totalAskDepthUsd: z.number(),
+          microstructure: MicrostructureSchema,
+        }),
+        simulation: z.object({
+          requestedUsd: z.number(),
+          filledUsd: z.number(),
+          unfilledUsd: z.number(),
+          fullyFilled: z.boolean(),
+          sharesFilled: z.number(),
+          bestPrice: z.number().nullable(),
+          worstFillPrice: z.number().nullable(),
+          vwapPrice: z.number().nullable(),
+          priceImpactBps: z.number().nullable(),
+          maxPayoutUsd: z.number(),
+          expectedProfitIfWinUsd: z.number(),
+          levelsConsumed: z.number(),
+          fills: z.array(z.object({ price: z.number(), sharesFilled: z.number(), usdSpent: z.number() })),
+        }),
       },
     },
     async ({ venue, market_id, side, usd_size }) => {
@@ -179,131 +293,460 @@ export function registerTools(server: McpServer, venues: VenueService): void {
     }
   );
 
-  // 5. get_price_history
+  // 5. fee_quote (NEW v3)
+  server.registerTool(
+    "fee_quote",
+    {
+      title: "Quote Exact Venue Fee Curve",
+      description:
+        "Computes exact parabolic venue fees (Kalshi 0.07*N*P*(1-P) ceil-cent, Polymarket Nov 2026 category curve, Limitless CLOB curve, Manifold play-money flag) in USD, bps, and effective net price.",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      inputSchema: {
+        venue: VENUE_ENUM,
+        price: z.number().gt(0).lt(1),
+        shares: z.number().positive().optional(),
+        usd_notional: z.number().positive().optional(),
+        category: z.string().optional().describe("Market category (affects Polymarket rate: Crypto=0.05, Sports/Finance=0.01, Politics=0)"),
+        role: z.enum(["taker", "maker"]).default("taker"),
+        rate_override: z.number().min(0).max(0.5).optional(),
+      },
+      outputSchema: {
+        venue: VENUE_ENUM,
+        currency: CURRENCY_ENUM,
+        venueRole: ROLE_ENUM,
+        feeRole: z.enum(["taker", "maker"]),
+        category: z.string(),
+        price: z.number(),
+        shares: z.number(),
+        grossNotionalUsd: z.number(),
+        rateApplied: z.number(),
+        formula: z.string(),
+        feeUsd: z.number(),
+        feeBps: z.number(),
+        effectivePrice: z.number(),
+        totalCostUsd: z.number(),
+        warning: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        return okResult(
+          quoteVenueFee({
+            venue: args.venue,
+            price: args.price,
+            shares: args.shares,
+            usdNotional: args.usd_notional,
+            category: args.category,
+            role: args.role,
+            rateOverride: args.rate_override,
+          })
+        );
+      } catch (err) {
+        return errResult("fee_quote", err);
+      }
+    }
+  );
+
+  // 6. executable_edge (NEW v3)
+  server.registerTool(
+    "executable_edge",
+    {
+      title: "Evaluate Net Executable Edge (Book + Fees)",
+      description:
+        "Walks the live L2 orderbook and deducts the exact venue fee curve to return ONE verdict: executable (true/false), net edge (bps) after slippage+fees, maxExecutableUsd, and recommended Kelly stake.",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      inputSchema: {
+        venue: VENUE_ENUM,
+        market_id: z.string().min(1),
+        side: z.enum(["buy_yes", "buy_no"]).default("buy_yes"),
+        fair_probability: z.number().gt(0).lt(1),
+        usd_size: z.number().positive().max(10_000_000),
+        category: z.string().optional(),
+        bankroll_usd: z.number().positive().default(10_000),
+        kelly_multiplier: z.number().gt(0).lte(1).default(0.25),
+        fee_rate_override: z.number().min(0).max(0.5).optional(),
+      },
+      outputSchema: {
+        venue: VENUE_ENUM,
+        currency: CURRENCY_ENUM,
+        venueRole: ROLE_ENUM,
+        marketId: z.string(),
+        side: z.enum(["buy_yes", "buy_no"]),
+        fairProbability: z.number(),
+        requestedUsd: z.number(),
+        executable: z.boolean(),
+        verdict: z.string(),
+        bestAsk: z.number().nullable(),
+        vwapFill: z.number().nullable(),
+        effectiveAllInPrice: z.number().nullable(),
+        quotedEdgeBps: z.number().nullable(),
+        slippageBps: z.number().nullable(),
+        feeBps: z.number(),
+        feeUsd: z.number(),
+        netEdgeAfterFeesAndSlippageBps: z.number().nullable(),
+        netEvPct: z.number().nullable(),
+        sharesFilled: z.number(),
+        unfilledUsd: z.number(),
+        maxExecutableUsd: z.number(),
+        recommendedKellyStakeUsd: z.number(),
+      },
+    },
+    async (args) => {
+      try {
+        const outcome = args.side === "buy_yes" ? "yes" : "no";
+        const [book, market] = await Promise.all([
+          venues.getOrderbook(args.venue, args.market_id, outcome),
+          args.category ? Promise.resolve(null) : venues.getMarket(args.venue, args.market_id).catch(() => null),
+        ]);
+        const result = computeExecutableEdge({
+          venue: args.venue,
+          marketId: book.marketId,
+          category: args.category ?? market?.category,
+          side: args.side,
+          asks: book.asks,
+          fairProbability: args.fair_probability,
+          usdSize: args.usd_size,
+          bankrollUsd: args.bankroll_usd,
+          kellyMultiplier: args.kelly_multiplier,
+          feeRateOverride: args.fee_rate_override,
+        });
+        return okResult(result);
+      } catch (err) {
+        return errResult("executable_edge", err);
+      }
+    }
+  );
+
+  // 7. match_market (NEW v3)
+  server.registerTool(
+    "match_market",
+    {
+      title: "Match Contract Across Venues",
+      description:
+        "Entity-, threshold-, date-, and polarity-aware cross-venue contract matcher across Polymarket, Kalshi, Limitless, and Manifold with confidence score and resolution-risk warnings.",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      inputSchema: {
+        venue: VENUE_ENUM,
+        id: z.string().min(1),
+        include_sentiment: z.boolean().default(true).describe("Include play-money Manifold as a sentiment counterpart"),
+        limit: z.number().int().min(1).max(15).default(5),
+      },
+      outputSchema: {
+        source: MarketSchema,
+        matches: z.array(CrossVenueMatchSchema),
+      },
+    },
+    async ({ venue, id, include_sentiment, limit }) => {
+      try {
+        return okResult(await venues.matchMarket({ venue, id, includeSentiment: include_sentiment, limit }));
+      } catch (err) {
+        return errResult("match_market", err);
+      }
+    }
+  );
+
+  // 8. smart_money_flow (NEW v3)
+  server.registerTool(
+    "smart_money_flow",
+    {
+      title: "Polymarket Whale & Smart-Money Flow",
+      description:
+        "Queries live Polymarket Data API v2 (/v2/trades & /v2/holders) to return large recent trades, YES vs NO net whale flow direction, and top holder concentration.",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      inputSchema: {
+        market_id: z.string().min(1).describe("Polymarket numeric market id or slug"),
+        min_trade_usd: z.number().min(1).default(250).describe("Minimum USD notional to classify as a large trade"),
+      },
+      outputSchema: {
+        venue: z.literal("polymarket"),
+        marketId: z.string(),
+        conditionId: z.string(),
+        question: z.string(),
+        recentTradeCount: z.number(),
+        largeTradeThresholdUsd: z.number(),
+        largeTrades: z.array(
+          z.object({
+            wallet: z.string(),
+            side: z.string(),
+            outcome: z.string(),
+            price: z.number(),
+            sizeShares: z.number(),
+            notionalUsd: z.number(),
+            timestamp: z.string(),
+          })
+        ),
+        netFlowDirection: z.enum(["bullish_yes", "bearish_no", "balanced"]),
+        yesBuyVolumeUsd: z.number(),
+        noBuyVolumeUsd: z.number(),
+        topHolders: z.array(
+          z.object({
+            outcomeIndex: z.number(),
+            tokenId: z.string(),
+            topHolderSharePct: z.number().nullable(),
+            holders: z.array(
+              z.object({
+                wallet: z.string(),
+                name: z.string().nullable(),
+                amountShares: z.number(),
+              })
+            ),
+          })
+        ),
+      },
+    },
+    async ({ market_id, min_trade_usd }) => {
+      try {
+        return okResult(await venues.getSmartMoneyFlow(market_id, min_trade_usd));
+      } catch (err) {
+        return errResult("smart_money_flow", err);
+      }
+    }
+  );
+
+  // 9. get_price_history
   server.registerTool(
     "get_price_history",
     {
-      title: "Get Live Price History & Steam Signals",
+      title: "Get Live Price History & Steam",
       description:
-        "Fetches live historical price points from Polymarket Data API v2, Kalshi candlesticks, or Manifold bet tape, returning 1h/24h deltas (bps), high/low range, realized volatility (bps), and a steam/momentum flag.",
+        "Historical price trajectory from Polymarket Data API v2, Kalshi candlesticks, or Manifold bets with 1h/24h deltas (bps), realized volatility, and steamFlag.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       inputSchema: {
-        venue: VENUE_ENUM.describe("Target prediction market venue"),
-        market_id: z.string().min(1).describe("Polymarket token_id/id/slug, Kalshi ticker, or Manifold id/slug"),
-        interval: z.enum(["6h", "1d", "1w", "1m"]).default("1d").describe("Lookback window"),
-        outcome: z.enum(["yes", "no"]).default("yes").describe("Outcome side (for Polymarket)"),
+        venue: VENUE_ENUM,
+        market_id: z.string().min(1),
+        interval: z.enum(["6h", "1d", "1w", "1m"]).default("1d"),
+        outcome: z.enum(["yes", "no"]).default("yes"),
+      },
+      outputSchema: {
+        venue: VENUE_ENUM,
+        marketId: z.string(),
+        tokenId: z.string().optional(),
+        interval: z.string(),
+        pointCount: z.number(),
+        latestPrice: z.number().nullable(),
+        high: z.number().nullable(),
+        low: z.number().nullable(),
+        delta1hBps: z.number().nullable(),
+        delta24hBps: z.number().nullable(),
+        realizedVolBps: z.number().nullable(),
+        steamFlag: z.enum(["bullish_steam", "bearish_steam", "stable"]),
+        points: z.array(z.object({ timestamp: z.string(), price: z.number() })),
       },
     },
     async ({ venue, market_id, interval, outcome }) => {
       try {
-        const history = await venues.getPriceHistory(venue, market_id, interval, outcome);
-        return okResult(history);
+        return okResult(await venues.getPriceHistory(venue, market_id, interval, outcome));
       } catch (err) {
         return errResult("get_price_history", err);
       }
     }
   );
 
-  // 6. scan_opportunities
+  // 10. scan_opportunities
   server.registerTool(
     "scan_opportunities",
     {
       title: "Scan Multi-Venue Opportunities",
       description:
-        "Live multi-venue scanner across Polymarket, Kalshi, and Manifold surfacing: (1) tightest-spread liquid markets, (2) multi-outcome Polymarket negRisk Dutch-book/overround anomalies, (3) cross-venue price divergences in bps, and (4) wide-spread market-making candidates.",
+        "Scans Polymarket, Kalshi, Limitless & Manifold for tightest real-money spreads, Polymarket negRisk Dutch-book anomalies, entity-verified cross-venue divergences, and market-making candidates.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       inputSchema: {
-        min_volume_24h: z.number().min(0).default(1000).describe("Minimum 24h volume filter for tight-spread list"),
-        min_divergence_bps: z
-          .number()
-          .int()
-          .min(25)
-          .max(5000)
-          .default(150)
-          .describe("Minimum cross-venue price divergence in bps"),
-        limit: z.number().int().min(1).max(25).default(6).describe("Max rows per opportunity bucket"),
+        min_volume_24h: z.number().min(0).default(1000),
+        min_divergence_bps: z.number().int().min(25).max(5000).default(150),
+        include_sentiment: z.boolean().default(true),
+        limit: z.number().int().min(1).max(25).default(6),
+      },
+      outputSchema: {
+        scannedAt: z.string(),
+        marketsScanned: z.number(),
+        realMoneyVenues: z.array(VENUE_ENUM),
+        sentimentVenues: z.array(VENUE_ENUM),
+        warnings: z.array(z.string()),
+        tightestSpreads: z.array(
+          z.object({
+            venue: VENUE_ENUM,
+            currency: z.string(),
+            id: z.string(),
+            question: z.string(),
+            yesPrice: z.number(),
+            spreadBps: z.number(),
+            volume24h: z.number(),
+            liquidity: z.number(),
+          })
+        ),
+        dutchBookAnomalies: z.array(
+          z.object({
+            eventSlug: z.string(),
+            title: z.string(),
+            outcomeCount: z.number(),
+            sumYesPrices: z.number(),
+            deviationBps: z.number(),
+            type: z.enum(["underround_arb", "overround_vig"]),
+            volume24h: z.number(),
+            url: z.string(),
+          })
+        ),
+        crossVenueDivergences: z.array(CrossVenueMatchSchema),
+        marketMakingCandidates: z.array(
+          z.object({
+            venue: VENUE_ENUM,
+            currency: z.string(),
+            id: z.string(),
+            question: z.string(),
+            yesPrice: z.number(),
+            spreadBps: z.number(),
+            volume24h: z.number(),
+            liquidity: z.number(),
+          })
+        ),
       },
     },
-    async ({ min_volume_24h, min_divergence_bps, limit }) => {
+    async ({ min_volume_24h, min_divergence_bps, include_sentiment, limit }) => {
       try {
-        const scan = await venues.scanOpportunities({
-          minVolume24h: min_volume_24h,
-          minDivergenceBps: min_divergence_bps,
-          limit,
-        });
-        return okResult(scan);
+        return okResult(
+          await venues.scanOpportunities({
+            minVolume24h: min_volume_24h,
+            minDivergenceBps: min_divergence_bps,
+            includeSentiment: include_sentiment,
+            limit,
+          })
+        );
       } catch (err) {
         return errResult("scan_opportunities", err);
       }
     }
   );
 
-  // 7. devig_odds
+  // 11. devig_odds
   server.registerTool(
     "devig_odds",
     {
       title: "De-Vig Sportsbook or Market Odds",
       description:
-        "Strips bookmaker hold (vig) from two-way or multi-way odds in American, Decimal, or Implied format using both Power (Shin-equivalent) and Proportional de-vig methods, and optionally computes EV% and edge in bps against a target market price.",
+        "Strips bookmaker hold from 2-way or multi-way odds (American/Decimal/Implied) using Power (Shin-equivalent) and Proportional methods, with optional EV% & edge bps.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       inputSchema: {
-        odds: z.array(z.number()).min(2).max(20).describe("Array of outcome odds (2 or more outcomes)"),
-        format: z.enum(["american", "decimal", "implied"]).describe("Input odds format"),
-        labels: z.array(z.string()).optional().describe("Optional human-readable labels for each outcome"),
-        target_market_price: z
-          .number()
-          .gt(0)
-          .lt(1)
-          .optional()
-          .describe("Optional target prediction-market price in (0, 1) to evaluate EV% and edge in bps"),
-        target_outcome_index: z
-          .number()
-          .int()
-          .min(0)
-          .default(0)
-          .describe("Index of the outcome in odds[] corresponding to target_market_price"),
+        odds: z.array(z.number()).min(2).max(20),
+        format: z.enum(["american", "decimal", "implied"]),
+        labels: z.array(z.string()).optional(),
+        target_market_price: z.number().gt(0).lt(1).optional(),
+        target_outcome_index: z.number().int().min(0).default(0),
+      },
+      outputSchema: {
+        methodNote: z.string(),
+        overround: z.number(),
+        holdPct: z.number(),
+        outcomes: z.array(
+          z.object({
+            label: z.string(),
+            rawImplied: z.number(),
+            proportionalFairProb: z.number(),
+            powerFairProb: z.number(),
+            fairAmericanOdds: z.number().nullable(),
+            fairDecimalOdds: z.number().nullable(),
+          })
+        ),
+        edgeAnalysis: z
+          .object({
+            targetOutcome: z.string(),
+            marketPrice: z.number(),
+            fairProbPower: z.number(),
+            fairProbProportional: z.number(),
+            edgeBpsPower: z.number(),
+            evPctPower: z.number(),
+            edgeBpsProportional: z.number(),
+            evPctProportional: z.number(),
+          })
+          .optional(),
       },
     },
     async ({ odds, format, labels, target_market_price, target_outcome_index }) => {
       try {
-        const result = devigOdds({
-          odds,
-          format,
-          labels,
-          targetMarketPrice: target_market_price,
-          targetOutcomeIndex: target_outcome_index,
-        });
-        return okResult(result);
+        return okResult(
+          devigOdds({
+            odds,
+            format,
+            labels,
+            targetMarketPrice: target_market_price,
+            targetOutcomeIndex: target_outcome_index,
+          })
+        );
       } catch (err) {
         return errResult("devig_odds", err);
       }
     }
   );
 
-  // 8. compare_markets
+  // 12. compare_markets
   server.registerTool(
     "compare_markets",
     {
       title: "Compare Cross-Venue Markets & Arbitrage",
       description:
-        "Compares a binary prediction market (Venue A) against either a second prediction market (Venue B) or a two-way sportsbook line, detecting guaranteed arbitrage (combined effective implied < 1), net ROI% after fees, exact USD hedge splits, and fair-value edge.",
+        "Compares Venue A against Venue B or a two-way sportsbook line, auto-applying exact venue fee curves (or custom bps), detecting guaranteed arb, net ROI%, and USD hedge splits.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       inputSchema: {
-        venue_a_name: z.string().default("Polymarket").describe("Name of Venue A"),
-        venue_a_yes: z.number().gt(0).lt(1).describe("Venue A YES ask price in (0, 1)"),
-        venue_a_no: z.number().gt(0).lt(1).optional().describe("Venue A NO ask price in (0, 1); defaults to 1 - venue_a_yes"),
-        venue_a_fee_bps: z.number().min(0).max(2000).default(0).describe("Venue A taker fee in basis points"),
-        venue_b_name: z.string().optional().describe("Name of Venue B or Sportsbook"),
-        venue_b_yes: z.number().gt(0).lt(1).optional().describe("Venue B YES ask price in (0, 1) (use this OR sportsbook_odds)"),
-        venue_b_no: z.number().gt(0).lt(1).optional().describe("Venue B NO ask price in (0, 1); defaults to 1 - venue_b_yes"),
-        venue_b_fee_bps: z.number().min(0).max(2000).default(0).describe("Venue B fee in basis points"),
-        sportsbook_odds: z.tuple([z.number(), z.number()]).optional().describe("Two-way sportsbook odds [YES, NO]"),
-        sportsbook_format: z.enum(["american", "decimal", "implied"]).default("american").describe("Format of sportsbook_odds"),
-        total_stake_usd: z.number().positive().default(1000).describe("Total combined stake in USD to split"),
+        venue_a_name: z.string().default("Polymarket"),
+        venue_a_id: VENUE_ENUM.optional().describe("Optional venue id to auto-apply real parabolic fee curve"),
+        venue_a_category: z.string().optional(),
+        venue_a_yes: z.number().gt(0).lt(1),
+        venue_a_no: z.number().gt(0).lt(1).optional(),
+        venue_a_fee_bps: z.number().min(0).max(2000).optional(),
+        venue_b_name: z.string().optional(),
+        venue_b_id: VENUE_ENUM.optional().describe("Optional venue id to auto-apply real parabolic fee curve"),
+        venue_b_category: z.string().optional(),
+        venue_b_yes: z.number().gt(0).lt(1).optional(),
+        venue_b_no: z.number().gt(0).lt(1).optional(),
+        venue_b_fee_bps: z.number().min(0).max(2000).optional(),
+        sportsbook_odds: z.tuple([z.number(), z.number()]).optional(),
+        sportsbook_format: z.enum(["american", "decimal", "implied"]).default("american"),
+        total_stake_usd: z.number().positive().default(1000),
+      },
+      outputSchema: {
+        hasArbitrage: z.boolean(),
+        bestStrategy: z.object({
+          description: z.string(),
+          combinedEffectiveImplied: z.number(),
+          grossRoiPct: z.number(),
+          netRoiPct: z.number(),
+          guaranteedPayoutUsd: z.number(),
+          guaranteedProfitUsd: z.number(),
+          legs: z.array(
+            z.object({
+              venue: z.string(),
+              side: z.enum(["YES", "NO"]),
+              rawPrice: z.number(),
+              feeBps: z.number(),
+              effectivePrice: z.number(),
+              stakeUsd: z.number(),
+              shares: z.number(),
+            })
+          ),
+        }),
+        allStrategies: z.array(
+          z.object({
+            description: z.string(),
+            combinedEffectiveImplied: z.number(),
+            netRoiPct: z.number(),
+            hasArbitrage: z.boolean(),
+          })
+        ),
+        edgeVsCounterparty: z
+          .object({
+            venueAPriceYes: z.number(),
+            counterpartyFairYes: z.number(),
+            edgeBps: z.number(),
+            evPct: z.number(),
+          })
+          .optional(),
+        sportsbookDevig: z.record(z.string(), z.unknown()).optional(),
       },
     },
     async (args) => {
       try {
+        if (args.venue_a_id === "manifold" || args.venue_b_id === "manifold") {
+          throw new Error("Manifold uses play-money Mana (MANA_PLAY_MONEY) and cannot be used for real-money arbitrage.");
+        }
         const venueANo = args.venue_a_no ?? 1 - args.venue_a_yes;
         const venueBName = args.venue_b_name ?? (args.sportsbook_odds ? "Sportsbook" : "Kalshi");
         let venueBYes: number;
@@ -328,22 +771,33 @@ export function registerTools(server: McpServer, venues: VenueService): void {
           throw new Error("Provide either venue_b_yes or sportsbook_odds.");
         }
 
+        const feeABps =
+          args.venue_a_fee_bps ??
+          (args.venue_a_id
+            ? quoteVenueFee({ venue: args.venue_a_id, price: args.venue_a_yes, usdNotional: args.total_stake_usd / 2, category: args.venue_a_category }).feeBps
+            : 0);
+        const feeBBps =
+          args.venue_b_fee_bps ??
+          (args.venue_b_id
+            ? quoteVenueFee({ venue: args.venue_b_id, price: venueBNo, usdNotional: args.total_stake_usd / 2, category: args.venue_b_category }).feeBps
+            : 0);
+
         const comparison = compareBinaryVenues({
           venueAName: args.venue_a_name,
           venueAYes: args.venue_a_yes,
           venueANo,
-          venueAFeeBps: args.venue_a_fee_bps,
+          venueAFeeBps: feeABps,
           venueBName,
           venueBYes,
           venueBNo,
-          venueBFeeBps: args.venue_b_fee_bps,
+          venueBFeeBps: feeBBps,
           totalStakeUsd: args.total_stake_usd,
           counterpartyFairYes,
         });
 
         return okResult({
           ...comparison,
-          ...(sportsbookDevig ? { sportsbookDevig } : {}),
+          ...(sportsbookDevig ? { sportsbookDevig: sportsbookDevig as unknown as Record<string, unknown> } : {}),
         });
       } catch (err) {
         return errResult("compare_markets", err);
@@ -351,20 +805,20 @@ export function registerTools(server: McpServer, venues: VenueService): void {
     }
   );
 
-  // 9. size_kelly (Single-Bet Monte Carlo OR Correlated Multi-Bet Portfolio Kelly)
+  // 13. size_kelly
   server.registerTool(
     "size_kelly",
     {
-      title: "Fractional & Correlated Portfolio Kelly Sizing",
+      title: "Fractional & Correlated Portfolio Kelly",
       description:
-        "Sizes either (A) a single bet with fractional Kelly + seeded Monte Carlo risk simulation (p10/p50/p90, P(profit), p95 max drawdown), OR (B) a correlated multi-bet portfolio (pass bets[] + correlation + max_total_exposure_pct) using covariance-adjusted Kelly allocation.",
+        "Sizes a single bet with seeded Monte Carlo risk percentiles OR a correlated multi-bet portfolio (pass bets[] + correlation + max_total_exposure_pct).",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       inputSchema: {
-        bankroll_usd: z.number().positive().describe("Current bankroll in USD"),
-        fair_probability: z.number().gt(0).lt(1).optional().describe("Single-bet mode: estimated true win probability in (0, 1)"),
-        market_price: z.number().gt(0).lt(1).optional().describe("Single-bet mode: contract price in (0, 1)"),
-        odds: z.number().optional().describe("Single-bet mode alternative to market_price: market odds"),
-        odds_format: z.enum(["american", "decimal", "implied"]).default("american").describe("Format of odds"),
+        bankroll_usd: z.number().positive(),
+        fair_probability: z.number().gt(0).lt(1).optional(),
+        market_price: z.number().gt(0).lt(1).optional(),
+        odds: z.number().optional(),
+        odds_format: z.enum(["american", "decimal", "implied"]).default("american"),
         bets: z
           .array(
             z.object({
@@ -375,25 +829,57 @@ export function registerTools(server: McpServer, venues: VenueService): void {
           )
           .min(1)
           .max(20)
-          .optional()
-          .describe("Portfolio mode: list of simultaneous bets to size jointly with covariance adjustment"),
-        correlation: z
-          .number()
-          .min(0)
-          .lt(0.99)
-          .default(0)
-          .describe("Portfolio mode: pairwise outcome correlation rho in [0, 0.99)"),
-        max_total_exposure_pct: z
-          .number()
-          .gt(0)
-          .lte(100)
-          .default(35)
-          .describe("Portfolio mode: hard cap on combined bankroll exposure %"),
-        kelly_fraction: z.enum(["quarter", "half", "full"]).default("quarter").describe("Preset Kelly fraction"),
-        kelly_multiplier: z.number().gt(0).lte(2).optional().describe("Optional custom Kelly multiplier"),
-        bets_per_path: z.number().int().min(1).max(2000).default(100).describe("Single-bet Monte Carlo horizon"),
-        paths: z.number().int().min(50).max(5000).default(500).describe("Single-bet Monte Carlo paths"),
-        seed: z.number().int().default(42).describe("Deterministic PRNG seed"),
+          .optional(),
+        correlation: z.number().min(0).lt(0.99).default(0),
+        max_total_exposure_pct: z.number().gt(0).lte(100).default(35),
+        kelly_fraction: z.enum(["quarter", "half", "full"]).default("quarter"),
+        kelly_multiplier: z.number().gt(0).lte(2).optional(),
+        bets_per_path: z.number().int().min(1).max(2000).default(100),
+        paths: z.number().int().min(50).max(5000).default(500),
+        seed: z.number().int().default(42),
+      },
+      outputSchema: {
+        mode: z.enum(["single", "portfolio"]),
+        bankrollUsd: z.number(),
+        kellyMultiplier: z.number(),
+        recommendedStakeUsd: z.number().optional(),
+        recommendedStakePct: z.number().optional(),
+        fullKellyFraction: z.number().optional(),
+        appliedFraction: z.number().optional(),
+        expectedLogGrowthPerBet: z.number().optional(),
+        edgeBps: z.number().optional(),
+        evPct: z.number().optional(),
+        monteCarlo: z
+          .object({
+            paths: z.number(),
+            betsPerPath: z.number(),
+            seed: z.number(),
+            p10FinalBankrollUsd: z.number(),
+            p50FinalBankrollUsd: z.number(),
+            p90FinalBankrollUsd: z.number(),
+            probabilityOfProfitPct: z.number(),
+            p95MaxDrawdownPct: z.number(),
+          })
+          .optional(),
+        pairwiseCorrelation: z.number().optional(),
+        maxTotalExposurePct: z.number().optional(),
+        totalAllocatedPct: z.number().optional(),
+        totalAllocatedUsd: z.number().optional(),
+        exposureCapped: z.boolean().optional(),
+        allocations: z
+          .array(
+            z.object({
+              label: z.string(),
+              fairProbability: z.number(),
+              marketPrice: z.number(),
+              edgeBps: z.number(),
+              evPct: z.number(),
+              standaloneFullKellyPct: z.number(),
+              adjustedAllocationPct: z.number(),
+              recommendedStakeUsd: z.number(),
+            })
+          )
+          .optional(),
       },
     },
     async (args) => {
@@ -402,18 +888,19 @@ export function registerTools(server: McpServer, venues: VenueService): void {
         const multiplier = args.kelly_multiplier ?? presetMap[args.kelly_fraction];
 
         if (args.bets && args.bets.length > 0) {
-          const portfolio = sizePortfolioKelly({
-            bankrollUsd: args.bankroll_usd,
-            bets: args.bets.map((b) => ({
-              label: b.label,
-              fairProbability: b.fair_probability,
-              marketPrice: b.market_price,
-            })),
-            kellyMultiplier: multiplier,
-            correlation: args.correlation,
-            maxTotalExposurePct: args.max_total_exposure_pct,
-          });
-          return okResult(portfolio);
+          return okResult(
+            sizePortfolioKelly({
+              bankrollUsd: args.bankroll_usd,
+              bets: args.bets.map((b) => ({
+                label: b.label,
+                fairProbability: b.fair_probability,
+                marketPrice: b.market_price,
+              })),
+              kellyMultiplier: multiplier,
+              correlation: args.correlation,
+              maxTotalExposurePct: args.max_total_exposure_pct,
+            })
+          );
         }
 
         if (args.fair_probability === undefined) {
@@ -428,7 +915,7 @@ export function registerTools(server: McpServer, venues: VenueService): void {
                   throw new Error("Provide either market_price (0..1) or odds + odds_format.");
                 })();
 
-        const result = sizeKellyWithMonteCarlo({
+        const single = sizeKellyWithMonteCarlo({
           bankrollUsd: args.bankroll_usd,
           fairProbability: args.fair_probability,
           marketPrice,
@@ -438,7 +925,7 @@ export function registerTools(server: McpServer, venues: VenueService): void {
           seed: args.seed,
         });
 
-        return okResult(result);
+        return okResult({ mode: "single" as const, ...single });
       } catch (err) {
         return errResult("size_kelly", err);
       }

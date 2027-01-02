@@ -161,6 +161,8 @@ export function normalizeKalshiMarket(
 
   return {
     venue: "kalshi",
+    currency: "USD",
+    role: "real_money",
     id: raw.ticker,
     slug: eventTicker,
     question,
@@ -272,6 +274,8 @@ export function normalizeKalshiOrderbook(
 
   return {
     venue: "kalshi",
+    currency: "USD",
+    role: "real_money",
     marketId: ticker,
     outcome,
     tokenId: `${ticker}:${outcome}`,
@@ -298,7 +302,6 @@ export class KalshiAdapter {
   async listActiveMarkets(limit = 120): Promise<NormalizedMarket[]> {
     const capped = Math.min(Math.max(limit, 1), 200);
     return this.marketCache.getOrSet(`active:${capped}`, async () => {
-      // Combine open events + non-MVE open markets in parallel for high recall across sports, macro, and science
       const [eventsRes, marketsRes] = await Promise.allSettled([
         this.http.getJson<{ events?: RawKalshiEvent[] }>(
           `${KALSHI_BASE}/events?status=open&with_nested_markets=true&limit=50`
@@ -413,6 +416,8 @@ export class KalshiAdapter {
       await this.http.getJson<unknown>(endpoint);
       return {
         venue: "kalshi",
+        role: "real_money",
+        currency: "USD",
         ok: true,
         latencyMs: Math.round(performance.now() - started),
         endpoint,
@@ -421,6 +426,8 @@ export class KalshiAdapter {
     } catch (err) {
       return {
         venue: "kalshi",
+        role: "real_money",
+        currency: "USD",
         ok: false,
         latencyMs: Math.round(performance.now() - started),
         endpoint,

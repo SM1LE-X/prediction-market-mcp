@@ -1,21 +1,24 @@
 import { ResilientHttpClient } from "../lib/http.js";
+import { evaluateMarketMatch } from "../lib/matcher.js";
 import { round } from "../lib/quant.js";
 import type {
   CacheStats,
   NormalizedMarket,
   NormalizedOrderbook,
   PriceHistorySummary,
+  SmartMoneyFlowSummary,
   VenueHealth,
   VenueId,
 } from "../types.js";
 import { KalshiAdapter } from "./kalshi.js";
+import { LimitlessAdapter } from "./limitless.js";
 import { ManifoldAdapter } from "./manifold.js";
 import { PolymarketAdapter } from "./polymarket.js";
 
 export type SearchSort = "volume24h" | "liquidity" | "spread" | "closing_soon";
 
 export interface SearchMarketsParams {
-  venue?: "all" | VenueId;
+  venue?: "all" | "real_money" | VenueId;
   query?: string;
   category?: string;
   minVolume24h?: number;
@@ -42,18 +45,24 @@ export interface DutchBookAnomaly {
 }
 
 export interface CrossVenueMatch {
-  similarity: number;
+  confidence: number;
   divergenceBps: number;
-  marketA: { venue: VenueId; id: string; question: string; yesPrice: number; liquidity: number };
-  marketB: { venue: VenueId; id: string; question: string; yesPrice: number; liquidity: number };
+  isRealMoneyArbCandidate: boolean;
+  matchReasons: string[];
+  resolutionRiskWarning?: string;
+  marketA: { venue: VenueId; role: string; id: string; question: string; yesPrice: number; liquidity: number };
+  marketB: { venue: VenueId; role: string; id: string; question: string; yesPrice: number; liquidity: number };
 }
 
 export interface OpportunityScanResult {
   scannedAt: string;
   marketsScanned: number;
+  realMoneyVenues: VenueId[];
+  sentimentVenues: VenueId[];
   warnings: string[];
   tightestSpreads: Array<{
     venue: VenueId;
+    currency: string;
     id: string;
     question: string;
     yesPrice: number;
@@ -65,6 +74,7 @@ export interface OpportunityScanResult {
   crossVenueDivergences: CrossVenueMatch[];
   marketMakingCandidates: Array<{
     venue: VenueId;
+    currency: string;
     id: string;
     question: string;
     yesPrice: number;
@@ -74,52 +84,35 @@ export interface OpportunityScanResult {
   }>;
 }
 
-const STOPWORDS = new Set([
-  "will", "the", "a", "an", "in", "on", "of", "to", "by", "for", "be", "is", "are",
-  "at", "or", "and", "before", "after", "through", "between", "this", "that", "any",
-  "yes", "no", "market", "win", "above", "below", "over", "under", "more", "than",
-]);
-
-function tokenizeQuestion(q: string): Set<string> {
-  const words = q
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .split(/\s+/)
-    .filter((w) => w.length >= 3 && !STOPWORDS.has(w));
-  return new Set(words);
-}
-
-function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 || b.size === 0) return 0;
-  let inter = 0;
-  for (const w of a) {
-    if (b.has(w)) inter += 1;
-  }
-  return inter / (a.size + b.size - inter);
-}
-
 export class VenueService {
   readonly polymarket: PolymarketAdapter;
   readonly kalshi: KalshiAdapter;
+  readonly limitless: LimitlessAdapter;
   readonly manifold: ManifoldAdapter;
 
   constructor(httpClient?: ResilientHttpClient) {
     const client = httpClient ?? new ResilientHttpClient();
     this.polymarket = new PolymarketAdapter(client);
     this.kalshi = new KalshiAdapter(client);
+    this.limitless = new LimitlessAdapter(client);
     this.manifold = new ManifoldAdapter(client);
   }
 
   async searchMarkets(params: SearchMarketsParams = {}): Promise<SearchMarketsResponse> {
-    const venueScope = params.venue ?? "all";
+    const scope = params.venue ?? "all";
     const venuesQueried: VenueId[] =
-      venueScope === "all" ? ["polymarket", "kalshi", "manifold"] : [venueScope];
+      scope === "all"
+        ? ["polymarket", "kalshi", "limitless", "manifold"]
+        : scope === "real_money"
+          ? ["polymarket", "kalshi", "limitless"]
+          : [scope];
     const warnings: string[] = [];
 
     const results = await Promise.allSettled(
       venuesQueried.map((v) => {
         if (v === "polymarket") return this.polymarket.listActiveMarkets(120, params.query);
         if (v === "kalshi") return this.kalshi.listActiveMarkets(120);
+        if (v === "limitless") return this.limitless.listActiveMarkets(40);
         return this.manifold.listActiveMarkets(60, params.query);
       })
     );
@@ -174,7 +167,7 @@ export class VenueService {
       }
     });
 
-    const limit = Math.min(Math.max(params.limit ?? 20, 1), 100);
+    const limit = Math.min(Math.max(params.limit ?? 15, 1), 100);
     const sliced = markets.slice(0, limit);
 
     return {
@@ -188,6 +181,7 @@ export class VenueService {
   async getMarket(venue: VenueId, idOrSlugOrTicker: string): Promise<NormalizedMarket> {
     if (venue === "polymarket") return this.polymarket.getMarket(idOrSlugOrTicker);
     if (venue === "kalshi") return this.kalshi.getMarket(idOrSlugOrTicker);
+    if (venue === "limitless") return this.limitless.getMarket(idOrSlugOrTicker);
     return this.manifold.getMarket(idOrSlugOrTicker);
   }
 
@@ -198,6 +192,7 @@ export class VenueService {
   ): Promise<NormalizedOrderbook> {
     if (venue === "polymarket") return this.polymarket.getOrderbook(marketOrTokenId, outcome);
     if (venue === "kalshi") return this.kalshi.getOrderbook(marketOrTokenId, outcome);
+    if (venue === "limitless") return this.limitless.getOrderbook(marketOrTokenId, outcome);
     return this.manifold.getOrderbook(marketOrTokenId, outcome);
   }
 
@@ -209,35 +204,115 @@ export class VenueService {
   ): Promise<PriceHistorySummary> {
     if (venue === "polymarket") return this.polymarket.getPriceHistory(marketOrTokenId, interval, outcome);
     if (venue === "kalshi") return this.kalshi.getPriceHistory(marketOrTokenId, interval);
-    return this.manifold.getPriceHistory(marketOrTokenId, interval);
+    if (venue === "manifold") return this.manifold.getPriceHistory(marketOrTokenId, interval);
+    throw new Error("Limitless Exchange does not expose a public historical candlestick endpoint yet; use get_orderbook for live CLOB quotes.");
+  }
+
+  async getSmartMoneyFlow(idOrSlug: string, minTradeUsd = 250): Promise<SmartMoneyFlowSummary> {
+    return this.polymarket.getSmartMoneyFlow(idOrSlug, minTradeUsd);
+  }
+
+  /**
+   * Entity-based cross-venue contract matcher: given a source market (or question),
+   * finds high-confidence counterparts on other venues with resolution-risk warnings.
+   */
+  async matchMarket(params: {
+    venue: VenueId;
+    id: string;
+    includeSentiment?: boolean;
+    limit?: number;
+  }): Promise<{
+    source: NormalizedMarket;
+    matches: CrossVenueMatch[];
+  }> {
+    const source = await this.getMarket(params.venue, params.id);
+    const otherVenues: VenueId[] = (["polymarket", "kalshi", "limitless", "manifold"] as VenueId[]).filter(
+      (v) => v !== params.venue && (params.includeSentiment !== false || v !== "manifold")
+    );
+
+    const searchTokens = source.question
+      .replace(/[^a-zA-Z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 4)
+      .slice(0, 3)
+      .join(" ");
+
+    const candidatesRes = await Promise.allSettled(
+      otherVenues.map((v) =>
+        this.searchMarkets({ venue: v, query: searchTokens || undefined, limit: 40 })
+      )
+    );
+
+    const matches: CrossVenueMatch[] = [];
+    for (const r of candidatesRes) {
+      if (r.status !== "fulfilled") continue;
+      for (const cand of r.value.markets) {
+        const evalRes = evaluateMarketMatch(source, cand);
+        if (!evalRes.matched) continue;
+        const isRealMoney = source.role === "real_money" && cand.role === "real_money";
+        matches.push({
+          confidence: evalRes.confidence,
+          divergenceBps: evalRes.priceDivergenceBps,
+          isRealMoneyArbCandidate: isRealMoney && evalRes.priceDivergenceBps >= 100,
+          matchReasons: evalRes.matchReasons,
+          ...(evalRes.resolutionRiskWarning ? { resolutionRiskWarning: evalRes.resolutionRiskWarning } : {}),
+          marketA: {
+            venue: source.venue,
+            role: source.role,
+            id: source.id,
+            question: source.question,
+            yesPrice: source.outcomes[0]?.price ?? 0,
+            liquidity: source.liquidity,
+          },
+          marketB: {
+            venue: cand.venue,
+            role: cand.role,
+            id: cand.id,
+            question: cand.question,
+            yesPrice: cand.outcomes[0]?.price ?? 0,
+            liquidity: cand.liquidity,
+          },
+        });
+      }
+    }
+
+    matches.sort((a, b) => b.confidence - a.confidence || b.divergenceBps - a.divergenceBps);
+    return {
+      source,
+      matches: matches.slice(0, params.limit ?? 5),
+    };
   }
 
   async scanOpportunities(opts: {
     minVolume24h?: number;
     minDivergenceBps?: number;
+    includeSentiment?: boolean;
     limit?: number;
   } = {}): Promise<OpportunityScanResult> {
     const minVol = opts.minVolume24h ?? 1000;
     const minDivBps = opts.minDivergenceBps ?? 150;
-    const limit = Math.min(Math.max(opts.limit ?? 8, 1), 25);
+    const limit = Math.min(Math.max(opts.limit ?? 6, 1), 25);
     const warnings: string[] = [];
 
-    const [polyRes, kalshiRes, manifoldRes, eventsRes] = await Promise.allSettled([
+    const [polyRes, kalshiRes, limRes, manifoldRes, eventsRes] = await Promise.allSettled([
       this.polymarket.listActiveMarkets(100),
       this.kalshi.listActiveMarkets(100),
+      this.limitless.listActiveMarkets(40),
       this.manifold.listActiveMarkets(60),
       this.polymarket.listActiveEvents(20),
     ]);
 
     const poly = polyRes.status === "fulfilled" ? polyRes.value : (warnings.push("polymarket scan failed"), []);
     const kalshi = kalshiRes.status === "fulfilled" ? kalshiRes.value : (warnings.push("kalshi scan failed"), []);
+    const limitless = limRes.status === "fulfilled" ? limRes.value : (warnings.push("limitless scan failed"), []);
     const manifold = manifoldRes.status === "fulfilled" ? manifoldRes.value : (warnings.push("manifold scan failed"), []);
     const events = eventsRes.status === "fulfilled" ? eventsRes.value : [];
 
-    const allMarkets = [...poly, ...kalshi, ...manifold];
+    const realMoneyMarkets = [...poly, ...kalshi, ...limitless];
+    const allMarkets = opts.includeSentiment === false ? realMoneyMarkets : [...realMoneyMarkets, ...manifold];
 
-    // 1. Tightest spreads on genuinely liquid markets
-    const tightestSpreads = allMarkets
+    // 1. Tightest spreads on real-money liquid markets ONLY
+    const tightestSpreads = realMoneyMarkets
       .filter((m) => m.spreadBps !== null && m.spreadBps > 0 && (m.volume24h >= minVol || m.liquidity >= 25_000))
       .filter((m) => {
         const p = m.outcomes[0]?.price ?? 0;
@@ -247,6 +322,7 @@ export class VenueService {
       .slice(0, limit)
       .map((m) => ({
         venue: m.venue,
+        currency: m.currency,
         id: m.id,
         question: m.question,
         yesPrice: m.outcomes[0]?.price ?? 0,
@@ -287,33 +363,35 @@ export class VenueService {
     }
     dutchBookAnomalies.sort((a, b) => Math.abs(b.deviationBps) - Math.abs(a.deviationBps));
 
-    // 3. Cross-venue candidate matches (Polymarket <-> Kalshi <-> Manifold)
-    const tokenized = allMarkets.map((m) => ({ m, tokens: tokenizeQuestion(m.question) }));
+    // 3. Entity-based cross-venue matching (replaces naive Jaccard!)
     const crossVenueDivergences: CrossVenueMatch[] = [];
-    for (let i = 0; i < tokenized.length; i += 1) {
-      const a = tokenized[i]!;
-      for (let j = i + 1; j < tokenized.length; j += 1) {
-        const b = tokenized[j]!;
-        if (a.m.venue === b.m.venue) continue;
-        const sim = jaccardSimilarity(a.tokens, b.tokens);
-        if (sim < 0.38) continue;
-        const pA = a.m.outcomes[0]?.price ?? 0;
-        const pB = b.m.outcomes[0]?.price ?? 0;
-        const divBps = Math.round(Math.abs(pA - pB) * 10_000);
-        if (divBps >= minDivBps) {
-          crossVenueDivergences.push({
-            similarity: round(sim, 3),
-            divergenceBps: divBps,
-            marketA: { venue: a.m.venue, id: a.m.id, question: a.m.question, yesPrice: pA, liquidity: a.m.liquidity },
-            marketB: { venue: b.m.venue, id: b.m.id, question: b.m.question, yesPrice: pB, liquidity: b.m.liquidity },
-          });
-        }
+    for (let i = 0; i < allMarkets.length; i += 1) {
+      const a = allMarkets[i]!;
+      for (let j = i + 1; j < allMarkets.length; j += 1) {
+        const b = allMarkets[j]!;
+        if (a.venue === b.venue) continue;
+        const ev = evaluateMarketMatch(a, b);
+        if (!ev.matched || ev.priceDivergenceBps < minDivBps) continue;
+        const isRealMoney = a.role === "real_money" && b.role === "real_money";
+        crossVenueDivergences.push({
+          confidence: ev.confidence,
+          divergenceBps: ev.priceDivergenceBps,
+          isRealMoneyArbCandidate: isRealMoney,
+          matchReasons: ev.matchReasons,
+          ...(ev.resolutionRiskWarning ? { resolutionRiskWarning: ev.resolutionRiskWarning } : {}),
+          marketA: { venue: a.venue, role: a.role, id: a.id, question: a.question, yesPrice: a.outcomes[0]?.price ?? 0, liquidity: a.liquidity },
+          marketB: { venue: b.venue, role: b.role, id: b.id, question: b.question, yesPrice: b.outcomes[0]?.price ?? 0, liquidity: b.liquidity },
+        });
       }
     }
-    crossVenueDivergences.sort((a, b) => b.similarity * b.divergenceBps - a.similarity * a.divergenceBps);
+    crossVenueDivergences.sort(
+      (a, b) =>
+        Number(b.isRealMoneyArbCandidate) - Number(a.isRealMoneyArbCandidate) ||
+        b.confidence * b.divergenceBps - a.confidence * a.divergenceBps
+    );
 
-    // 4. Market-making candidates (wide spread + decent liquidity + non-extreme price)
-    const marketMakingCandidates = allMarkets
+    // 4. Market-making candidates (real-money venues only)
+    const marketMakingCandidates = realMoneyMarkets
       .filter((m) => m.spreadBps !== null && m.spreadBps >= 150 && m.liquidity >= 5000)
       .filter((m) => {
         const p = m.outcomes[0]?.price ?? 0;
@@ -323,6 +401,7 @@ export class VenueService {
       .slice(0, limit)
       .map((m) => ({
         venue: m.venue,
+        currency: m.currency,
         id: m.id,
         question: m.question,
         yesPrice: m.outcomes[0]?.price ?? 0,
@@ -334,6 +413,8 @@ export class VenueService {
     return {
       scannedAt: new Date().toISOString(),
       marketsScanned: allMarkets.length,
+      realMoneyVenues: ["polymarket", "kalshi", "limitless"],
+      sentimentVenues: ["manifold"],
       warnings,
       tightestSpreads,
       dutchBookAnomalies: dutchBookAnomalies.slice(0, limit),
@@ -349,6 +430,7 @@ export class VenueService {
     const venues = await Promise.all([
       this.polymarket.health(),
       this.kalshi.health(),
+      this.limitless.health(),
       this.manifold.health(),
     ]);
     return {
@@ -356,6 +438,7 @@ export class VenueService {
       caches: [
         ...this.polymarket.cacheStats(),
         ...this.kalshi.cacheStats(),
+        ...this.limitless.cacheStats(),
         ...this.manifold.cacheStats(),
       ],
     };

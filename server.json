@@ -1,0 +1,26 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.SM1LE-X/prediction-market-mcp",
+  "description": "Live Prediction-Market & Sports Betting MCP Server across Polymarket, Kalshi, Limitless, and Manifold with exact venue fee curves, executable net edge, entity-based matching, whale flow, and correlated Kelly sizing.",
+  "repository": {
+    "url": "https://github.com/SM1LE-X/prediction-market-mcp",
+    "source": "github"
+  },
+  "version": "3.0.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@sm1le-x/prediction-market-mcp",
+      "version": "3.0.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://prediction-market-mcp.<your-subdomain>.workers.dev/mcp"
+    }
+  ]
+}

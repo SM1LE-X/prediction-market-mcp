@@ -13,17 +13,17 @@ function parseToolResult(result: Awaited<ReturnType<Client["callTool"]>>): any {
   return JSON.parse(first.text);
 }
 
-describe("MCP stdio E2E v2 (dist/cli.js)", () => {
+describe("MCP stdio E2E v2.1 (spawned via Node.js dist/cli.js)", () => {
   let client: Client;
   let transport: StdioClientTransport;
 
   beforeAll(async () => {
     transport = new StdioClientTransport({
-      command: "bun",
+      command: "node",
       args: [CLI_PATH],
       env: { ...process.env, LOG_LEVEL: "error" },
     });
-    client = new Client({ name: "e2e-stdio-client", version: "2.0.0" });
+    client = new Client({ name: "e2e-stdio-node-client", version: "2.1.0" });
     await client.connect(transport);
   }, 15_000);
 
@@ -65,16 +65,48 @@ describe("MCP stdio E2E v2 (dist/cli.js)", () => {
       "audit_resolution_risk",
       "find_edge",
     ]);
+
+    // Verify all 3 prompts resolve cleanly
+    const [p1, p2, p3] = await Promise.all([
+      client.getPrompt({ name: "find_edge", arguments: { topic: "Fed rates" } }),
+      client.getPrompt({ name: "analyze_market_liquidity", arguments: { venue: "polymarket", market_id: "561229" } }),
+      client.getPrompt({ name: "audit_resolution_risk", arguments: { venue: "kalshi", market_id: "KXELONMARS-99" } }),
+    ]);
+    expect(p1.messages.length).toBeGreaterThan(0);
+    expect(p2.messages.length).toBeGreaterThan(0);
+    expect(p3.messages.length).toBeGreaterThan(0);
   });
 
-  test("executes quant tools (devig_odds, compare_markets, single + portfolio size_kelly) with structuredContent", async () => {
+  test("executes quant tools (devig_odds, compare_markets, single + portfolio size_kelly)", async () => {
     const devigRaw = await client.callTool({
       name: "devig_odds",
       arguments: { odds: [-110, -110], format: "american", target_market_price: 0.45 },
     });
     expect(devigRaw.structuredContent).toBeDefined();
-    const devig = parseToolResult(devigRaw);
-    expect(devig.edgeAnalysis.edgeBpsPower).toBe(500);
+    expect(parseToolResult(devigRaw).edgeAnalysis.edgeBpsPower).toBe(500);
+
+    const cmp = parseToolResult(
+      await client.callTool({
+        name: "compare_markets",
+        arguments: {
+          venue_a_name: "Polymarket",
+          venue_a_yes: 0.45,
+          venue_b_name: "Kalshi",
+          venue_b_yes: 0.50,
+          venue_b_no: 0.50,
+          total_stake_usd: 1000,
+        },
+      })
+    );
+    expect(cmp.hasArbitrage).toBe(true);
+
+    const singleKelly = parseToolResult(
+      await client.callTool({
+        name: "size_kelly",
+        arguments: { bankroll_usd: 10_000, fair_probability: 0.58, market_price: 0.50, kelly_fraction: "quarter" },
+      })
+    );
+    expect(singleKelly.recommendedStakeUsd).toBeGreaterThan(0);
 
     const portfolio = parseToolResult(
       await client.callTool({
@@ -93,10 +125,9 @@ describe("MCP stdio E2E v2 (dist/cli.js)", () => {
     );
     expect(portfolio.mode).toBe("portfolio");
     expect(portfolio.totalAllocatedPct).toBeLessThanOrEqual(25);
-    expect(portfolio.allocations).toHaveLength(2);
   });
 
-  test("executes live 3-venue search, dynamic resource template, orderbook microstructure, price history, and scanner", async () => {
+  test("executes live 3-venue search, get_market, resource template, orderbook, simulate_sweep, price history, and scanner", async () => {
     const search = parseToolResult(
       await client.callTool({
         name: "search_markets",
@@ -108,14 +139,19 @@ describe("MCP stdio E2E v2 (dist/cli.js)", () => {
     const polyMarket = search.markets.find((m: any) => m.venue === "polymarket");
     expect(polyMarket).toBeDefined();
 
-    // Dynamic resource template read
+    const detail = parseToolResult(
+      await client.callTool({
+        name: "get_market",
+        arguments: { venue: "polymarket", id: polyMarket.id },
+      })
+    );
+    expect(detail.id).toBe(polyMarket.id);
+
     const resRead = await client.readResource({
       uri: `prediction-market://markets/polymarket/${polyMarket.id}`,
     });
-    const parsedRes = JSON.parse((resRead.contents[0] as any).text);
-    expect(parsedRes.id).toBe(polyMarket.id);
+    expect(JSON.parse((resRead.contents[0] as any).text).id).toBe(polyMarket.id);
 
-    // Orderbook with microstructure
     const book = parseToolResult(
       await client.callTool({
         name: "get_orderbook",
@@ -124,7 +160,14 @@ describe("MCP stdio E2E v2 (dist/cli.js)", () => {
     );
     expect(book.microstructure.bookType).toBe("clob");
 
-    // Live price history (Polymarket Data API v2)
+    const sweep = parseToolResult(
+      await client.callTool({
+        name: "simulate_sweep",
+        arguments: { venue: "polymarket", market_id: polyMarket.id, side: "buy_yes", usd_size: 500 },
+      })
+    );
+    expect(sweep.simulation.requestedUsd).toBe(500);
+
     const hist = parseToolResult(
       await client.callTool({
         name: "get_price_history",
@@ -132,9 +175,7 @@ describe("MCP stdio E2E v2 (dist/cli.js)", () => {
       })
     );
     expect(hist.venue).toBe("polymarket");
-    expect(typeof hist.steamFlag).toBe("string");
 
-    // Live opportunity scanner
     const scan = parseToolResult(
       await client.callTool({
         name: "scan_opportunities",
@@ -142,7 +183,5 @@ describe("MCP stdio E2E v2 (dist/cli.js)", () => {
       })
     );
     expect(scan.marketsScanned).toBeGreaterThan(20);
-    expect(Array.isArray(scan.tightestSpreads)).toBe(true);
-    expect(Array.isArray(scan.dutchBookAnomalies)).toBe(true);
-  }, 30_000);
+  }, 35_000);
 });

@@ -1,22 +1,38 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { logger } from "./lib/logger.js";
+import { simulateOrderbookSweep } from "./lib/quant.js";
 import { createPredictionMarketServer, SERVER_NAME, SERVER_VERSION } from "./server.js";
 import { startHttpServer } from "./transports/http.js";
+import { VenueService } from "./venues/index.js";
+
+type InitTarget = "cursor" | "claude" | "windsurf" | "http";
 
 interface CliConfig {
-  mode: "stdio" | "http";
+  mode: "stdio" | "http" | "doctor" | "demo" | "init";
   port: number;
   hostname: string;
+  initTarget: InitTarget;
+  writeConfig: boolean;
   showHelp: boolean;
   showVersion: boolean;
 }
 
+function runtimeLabel(): string {
+  const bunVer = (globalThis as { Bun?: { version?: string } }).Bun?.version;
+  return bunVer ? `Bun ${bunVer}` : `Node ${process.versions.node}`;
+}
+
 function parseArgs(argv: string[]): CliConfig {
-  let mode: "stdio" | "http" =
+  let mode: CliConfig["mode"] =
     process.env.MCP_TRANSPORT?.toLowerCase() === "http" ? "http" : "stdio";
   let port = Number(process.env.PORT ?? "3000");
   let hostname = process.env.HOST ?? "0.0.0.0";
+  let initTarget: InitTarget = "cursor";
+  let writeConfig = false;
   let showHelp = false;
   let showVersion = false;
 
@@ -26,6 +42,24 @@ function parseArgs(argv: string[]): CliConfig {
       mode = "http";
     } else if (arg === "--stdio") {
       mode = "stdio";
+    } else if (arg === "--doctor" || arg === "doctor") {
+      mode = "doctor";
+    } else if (arg === "--demo" || arg === "demo") {
+      mode = "demo";
+    } else if (arg === "--init" || arg === "init") {
+      mode = "init";
+      const next = argv[i + 1];
+      if (next && !next.startsWith("-")) {
+        const lower = next.toLowerCase();
+        if (lower === "cursor" || lower === "claude" || lower === "windsurf" || lower === "http") {
+          initTarget = lower;
+          i += 1;
+        } else {
+          throw new Error(`Unknown --init target "${next}". Expected: cursor | claude | windsurf | http`);
+        }
+      }
+    } else if (arg === "--write") {
+      writeConfig = true;
     } else if (arg === "--port" || arg === "-p") {
       const next = argv[i + 1];
       if (!next || !Number.isInteger(Number(next)) || Number(next) < 0 || Number(next) > 65535) {
@@ -45,48 +79,173 @@ function parseArgs(argv: string[]): CliConfig {
     }
   }
 
-  return { mode, port, hostname, showHelp, showVersion };
+  return { mode, port, hostname, initTarget, writeConfig, showHelp, showVersion };
 }
 
 function printHelp(): void {
   process.stderr.write(
     [
-      `${SERVER_NAME} v${SERVER_VERSION}`,
+      `${SERVER_NAME} v${SERVER_VERSION} (${runtimeLabel()})`,
       "",
       "Usage:",
-      "  prediction-market-mcp                 Start over stdio (default for Cursor / Claude Desktop)",
-      "  prediction-market-mcp --http [opts]   Start Streamable HTTP server (/mcp + /health)",
+      "  prediction-market-mcp                        Start MCP server over stdio (default)",
+      "  prediction-market-mcp --http [--port 3000]   Start Streamable HTTP server (/mcp, /health, server-card)",
+      "  prediction-market-mcp --doctor               Check live connectivity & latency across all 3 venues",
+      "  prediction-market-mcp --demo                 Run a live 5-second market, CLOB sweep & scanner demo",
+      "  prediction-market-mcp --init [target]        Print MCP client config (cursor | claude | windsurf | http)",
       "",
       "Options:",
-      "  --http                Run Streamable HTTP transport instead of stdio",
-      "  --stdio               Run stdio transport (default)",
       "  -p, --port <number>   HTTP listen port (default: 3000 or $PORT)",
       "  --host <address>      HTTP bind host (default: 0.0.0.0 or $HOST)",
+      "  --write               With --init cursor, write .cursor/mcp.json in current directory",
       "  -v, --version         Print version",
       "  -h, --help            Show this help",
       "",
-      "Environment:",
-      "  MCP_TRANSPORT=http    Alternative way to enable HTTP mode",
-      "  LOG_LEVEL=debug|info|warn|error|silent (logs always write to stderr)",
-      "",
     ].join("\n")
   );
+}
+
+async function runDoctor(): Promise<number> {
+  const svc = new VenueService();
+  const t0 = performance.now();
+  const { venues } = await svc.getStatus();
+  const totalMs = Math.round(performance.now() - t0);
+
+  const lines = [
+    `${SERVER_NAME} v${SERVER_VERSION} — doctor (${runtimeLabel()})`,
+    "─".repeat(62),
+  ];
+
+  let allOk = true;
+  for (const v of venues) {
+    if (!v.ok) allOk = false;
+    const badge = v.ok ? "OK  " : "FAIL";
+    const name = v.venue.padEnd(12);
+    const lat = `${v.latencyMs}ms`.padStart(6);
+    lines.push(`  [${badge}] ${name} ${lat}  ${v.ok ? v.endpoint : v.error}`);
+  }
+  lines.push("─".repeat(62));
+  lines.push(`  Result: ${allOk ? "All 3 live venues healthy" : "One or more venues degraded"} (${totalMs}ms total)`);
+  process.stdout.write(lines.join("\n") + "\n");
+  return allOk ? 0 : 1;
+}
+
+async function runDemo(): Promise<number> {
+  const svc = new VenueService();
+  const t0 = performance.now();
+
+  process.stdout.write(`${SERVER_NAME} v${SERVER_VERSION} — live 3-venue showcase (${runtimeLabel()})\n`);
+  process.stdout.write("─".repeat(74) + "\n");
+
+  const scan = await svc.scanOpportunities({ limit: 3 });
+  process.stdout.write(`Scanned ${scan.marketsScanned} live markets across Polymarket, Kalshi & Manifold in ${Math.round(performance.now() - t0)}ms\n\n`);
+
+  process.stdout.write("1. Tightest Liquid Markets:\n");
+  for (const m of scan.tightestSpreads.slice(0, 3)) {
+    const q = m.question.length > 52 ? m.question.slice(0, 49) + "..." : m.question;
+    process.stdout.write(
+      `   [${m.venue.padEnd(10)}] ${(m.yesPrice * 100).toFixed(1).padStart(5)}c | ${String(m.spreadBps).padStart(3)} bps | 24h $${Math.round(m.volume24h).toLocaleString().padStart(9)} | ${q}\n`
+    );
+  }
+
+  const pick = scan.tightestSpreads.find((m) => m.venue === "polymarket");
+  if (pick) {
+    const book = await svc.getOrderbook("polymarket", pick.id, "yes");
+    const sweep = simulateOrderbookSweep(book.asks, 2500);
+    process.stdout.write(`\n2. Live CLOB $2,500 Sweep (${pick.venue} #${pick.id}):\n`);
+    process.stdout.write(
+      `   Best Bid/Ask: ${book.bestBid ?? "-"} / ${book.bestAsk ?? "-"} | Microprice: ${book.microstructure.microprice ?? "-"} | Imbalance: ${book.microstructure.imbalanceRatio ?? "-"}\n`
+    );
+    process.stdout.write(
+      `   $2,500 Sweep: VWAP ${sweep.vwapPrice ?? "-"} | Impact: +${sweep.priceImpactBps ?? 0} bps | Shares: ${sweep.sharesFilled} | Unfilled: $${sweep.unfilledUsd}\n`
+    );
+  }
+
+  if (scan.dutchBookAnomalies.length > 0) {
+    process.stdout.write("\n3. Multi-Outcome Polymarket negRisk Anomalies:\n");
+    for (const d of scan.dutchBookAnomalies.slice(0, 3)) {
+      const sign = d.deviationBps > 0 ? "+" : "";
+      process.stdout.write(
+        `   ${d.title.slice(0, 44).padEnd(44)} | ${String(d.outcomeCount).padStart(2)} legs | sumYes=${d.sumYesPrices.toFixed(3)} (${sign}${d.deviationBps} bps)\n`
+      );
+    }
+  }
+
+  process.stdout.write("─".repeat(74) + "\n");
+  process.stdout.write("Ready for MCP clients. Run `--init cursor` or `--init claude` for config.\n");
+  return 0;
+}
+
+function runInit(target: InitTarget, writeFlag: boolean): number {
+  const selfPath = fileURLToPath(import.meta.url);
+  const cliEntry = selfPath.endsWith(".ts")
+    ? resolve(dirname(selfPath), "../dist/cli.js")
+    : resolve(selfPath);
+
+  const configObj =
+    target === "http"
+      ? {
+          mcpServers: {
+            "prediction-market": {
+              url: "http://127.0.0.1:3000/mcp",
+            },
+          },
+        }
+      : {
+          mcpServers: {
+            "prediction-market": {
+              command: "node",
+              args: [cliEntry],
+              env: {
+                LOG_LEVEL: "warn",
+              },
+            },
+          },
+        };
+
+  const json = JSON.stringify(configObj, null, 2) + "\n";
+
+  if (writeFlag && target === "cursor") {
+    const outPath = resolve(process.cwd(), ".cursor/mcp.json");
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, json, "utf8");
+    process.stdout.write(`Wrote Cursor MCP config to ${outPath}\n`);
+    return 0;
+  }
+
+  const targetHint: Record<InitTarget, string> = {
+    cursor: "# Save to .cursor/mcp.json (or pass --write)",
+    claude: "# Add to claude_desktop_config.json",
+    windsurf: "# Add to ~/.codeium/windsurf/mcp_config.json",
+    http: "# Start server with `--http --port 3000`, then use:",
+  };
+  process.stdout.write(`${targetHint[target]}\n${json}`);
+  return 0;
 }
 
 async function main(): Promise<void> {
   const config = parseArgs(process.argv.slice(2));
 
   if (config.showVersion) {
-    process.stderr.write(`${SERVER_NAME} ${SERVER_VERSION}\n`);
+    process.stdout.write(`${SERVER_NAME} ${SERVER_VERSION}\n`);
     process.exit(0);
   }
   if (config.showHelp) {
     printHelp();
     process.exit(0);
   }
+  if (config.mode === "doctor") {
+    process.exit(await runDoctor());
+  }
+  if (config.mode === "demo") {
+    process.exit(await runDemo());
+  }
+  if (config.mode === "init") {
+    process.exit(runInit(config.initTarget, config.writeConfig));
+  }
 
   if (config.mode === "http") {
-    const running = startHttpServer({ port: config.port, hostname: config.hostname });
+    const running = await startHttpServer({ port: config.port, hostname: config.hostname });
     const shutdown = async (signal: string) => {
       logger.info("shutdown_signal", { signal });
       await running.stop();
@@ -101,7 +260,7 @@ async function main(): Promise<void> {
   const { server } = createPredictionMarketServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  logger.info("stdio_server_started", { name: SERVER_NAME, version: SERVER_VERSION });
+  logger.info("stdio_server_started", { name: SERVER_NAME, version: SERVER_VERSION, runtime: runtimeLabel() });
 
   const shutdown = async (signal: string) => {
     logger.info("shutdown_signal", { signal });

@@ -1,6 +1,6 @@
 {
   "name": "prediction-market-mcp",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Prediction-Market & Sports Betting MCP Server (Polymarket, Kalshi, Manifold): live CLOB microstructure, sweep slippage, price history, opportunity scanner, de-vig, arb, and correlated portfolio Kelly.",
   "type": "module",
   "license": "MIT",
@@ -14,9 +14,12 @@
   ],
   "scripts": {
     "dev": "bun run src/cli.ts",
-    "build": "bun build src/cli.ts --outdir dist --target bun --sourcemap=linked && chmod +x dist/cli.js",
-    "start": "bun run dist/cli.js",
-    "start:http": "bun run dist/cli.js --http --port 3000",
+    "build": "bun build src/cli.ts --outdir dist --target node --sourcemap=linked && chmod +x dist/cli.js",
+    "prepare": "bun run build",
+    "start": "node dist/cli.js",
+    "start:http": "node dist/cli.js --http --port 3000",
+    "doctor": "node dist/cli.js --doctor",
+    "demo": "node dist/cli.js --demo",
     "test": "bun test",
     "test:unit": "bun test test/unit",
     "test:e2e": "bun test test/e2e",
@@ -24,6 +27,7 @@
     "typecheck": "bunx tsc --noEmit"
   },
   "engines": {
+    "node": ">=20.0.0",
     "bun": ">=1.2.0"
   },
   "keywords": [

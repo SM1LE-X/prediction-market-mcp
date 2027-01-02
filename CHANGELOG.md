@@ -1,19 +1,17 @@
 # Changelog
 
-## 2.0.0 — 2027-01-01
+## 2.1.0 — 2027-01-02
 
 ### Added
-- **Manifold Markets** live venue adapter (`src/venues/manifold.ts`) with search, detail, bet-tape price history, and synthetic CPMM orderbook depth.
-- **`get_price_history`** tool wired to Polymarket Data API v2 (`/v2/prices-history`), Kalshi Trade API v2 candlesticks, and Manifold bets, returning 1h/24h deltas (bps), high/low, realized volatility (bps), and steam flags.
-- **`scan_opportunities`** live multi-venue scanner: tightest spreads, Polymarket negRisk Dutch-book overround/underround anomalies, cross-venue Polymarket ↔ Kalshi ↔ Manifold price divergences, and market-making candidates.
-- **Correlated Portfolio Kelly** in `size_kelly` (`bets[]`, `correlation`, `max_total_exposure_pct`) via covariance-matrix Gaussian elimination.
-- **Orderbook microstructure** on `get_orderbook` and `simulate_sweep`: `imbalanceRatio`, size-weighted `microprice`, and `effectiveSpread1kBps`.
-- **2027 MCP Protocol upgrades**: `GET /.well-known/mcp/server-card.json`, dynamic resource template `prediction-market://markets/{venue}/{id}`, tool `annotations`, and `structuredContent`.
-- **Software-factory verification**: mathematical invariant/property tests (`test/unit/invariants.test.ts`), `bun run bench` (`scripts/bench.ts`), `ARCHITECTURE.md`, and `docker-compose.yml`.
+- **Universal Node.js 20+ & Bun runtime support**: replaced Bun-only `Bun.serve` with a universal `node:http` Web-Standards adapter in `src/transports/http.ts` and switched the build target to `--target node` (`#!/usr/bin/env node`).
+- **Zero-friction CLI commands**: `--doctor` (live 3-venue health & latency check), `--demo` (live 5-second market, CLOB sweep & negRisk showcase), and `--init [cursor|claude|windsurf|http] [--write]`.
+- **Flagship landing-page `README.md`** with minimalist dark SVG hero banner (`assets/hero.svg`), 30-second quickstart, dated live terminal output, "Ask Your Agent" prompts, and Mermaid architecture diagram.
 
-### Improved
-- Cut `search_markets` payload size ~70% by omitting verbose `resolutionRules` from list rows (still returned in `get_market` and dynamic market resources).
-- Improved search recall via Polymarket `/public-search` and Kalshi `/markets?mve_filter=exclude` merged with `/events`.
+### Verified
+- All 9 MCP tools, both resources (static + dynamic template), all 3 prompts, and Streamable HTTP (`/mcp`, `/health`, `/.well-known/mcp/server-card.json`) tested live under both **Node 24.24.0** and **Bun 1.4.4**.
+
+## 2.0.0 — 2027-01-01
+- Added Manifold Markets live adapter, `get_price_history`, `scan_opportunities`, correlated portfolio Kelly, CLOB microstructure metrics, 2027 MCP server card, dynamic resource template, mathematical invariant tests, and `bun run bench`.
 
 ## 1.0.0 — 2027-01-01
 - Initial release with Polymarket + Kalshi adapters, 7 MCP tools, `stdio` + Streamable HTTP transports, CI, and Dockerfile.

@@ -46,7 +46,8 @@ function ceilCent(amountUsd: number): number {
  */
 export function resolvePolymarketFeeRate(category?: string): number {
   const c = (category ?? "").toLowerCase();
-  if (/crypto|btc|eth|sol|minutely|5m|15m|short/.test(c)) return 0.05;
+  if (/crypto|bitcoin|ethereum|solana|btc|eth|sol|minutely|5m|15m|short/.test(c)) return 0.05;
+  if (/politic|election|geopolit/.test(c)) return 0.0;
   if (/sport|nba|nfl|mlb|nhl|soccer|ufc|finance|macro|fed|stock|tech/.test(c)) return 0.01;
   return 0.0;
 }
@@ -125,7 +126,7 @@ export function quoteVenueFee(input: FeeQuoteInput): FeeQuoteResult {
   }
 
   const totalCostUsd = grossNotionalUsd + feeUsd;
-  const effectivePrice = Math.min(0.999999, totalCostUsd / shares);
+  const effectivePrice = totalCostUsd / shares;
   const feeBps = Math.round((effectivePrice - price) * 10_000);
 
   return {
@@ -256,15 +257,22 @@ export function computeExecutableEdge(params: {
     }
   }
 
-  // Quarter-Kelly default sizing on the net all-in price, capped by maxExecutableUsd
+  const executable =
+    venueRole === "real_money" &&
+    effectiveAllInPrice < 1 &&
+    netEdgeBps > 0 &&
+    sweep.filledUsd > 0;
+
+  // Quarter-Kelly default sizing on the net all-in price, capped by maxExecutableUsd (0 for non-executable / play-money)
   const bankroll = params.bankrollUsd ?? 10_000;
   const mult = params.kellyMultiplier ?? 0.25;
-  const b = (1 - effectiveAllInPrice) / effectiveAllInPrice;
-  const rawFullKelly = Math.max(0, (b * fairProbability - (1 - fairProbability)) / b);
-  const rawKellyUsd = bankroll * Math.min(0.95, rawFullKelly * mult);
-  const recommendedKellyStakeUsd = round(Math.min(rawKellyUsd, maxExecutableUsd), 2);
-
-  const executable = venueRole === "real_money" && netEdgeBps > 0 && sweep.filledUsd > 0;
+  let recommendedKellyStakeUsd = 0;
+  if (executable && effectiveAllInPrice > 0 && effectiveAllInPrice < 1) {
+    const b = (1 - effectiveAllInPrice) / effectiveAllInPrice;
+    const rawFullKelly = Math.max(0, (b * fairProbability - (1 - fairProbability)) / b);
+    const rawKellyUsd = bankroll * Math.min(0.95, rawFullKelly * mult);
+    recommendedKellyStakeUsd = round(Math.min(rawKellyUsd, maxExecutableUsd), 2);
+  }
   const verdict =
     venueRole === "sentiment_signal"
       ? "SENTIMENT_ONLY: Manifold uses play-money Mana; do not execute as real-money arb."

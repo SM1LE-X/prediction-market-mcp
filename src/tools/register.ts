@@ -940,7 +940,8 @@ export function registerTools(server: McpServer, venues: VenueService): void {
   const ContractRefOrSpecSchema = z.object({
     venue: VENUE_ENUM,
     market_id: z.string().min(1).optional().describe("Live market id/slug/ticker to fetch rules from venue"),
-    question: z.string().optional().describe("Offline contract question (optional if market_id is provided)"),
+    id: z.string().min(1).optional().describe("Alias for market_id"),
+    question: z.string().optional().describe("Offline contract question (optional if market_id/id is provided)"),
     category: z.string().optional(),
     resolution_rules: z.string().optional(),
     resolution_source: z.string().optional(),
@@ -981,8 +982,9 @@ export function registerTools(server: McpServer, venues: VenueService): void {
     async ({ market_a, market_b }) => {
       try {
         const resolveSpec = async (ref: z.infer<typeof ContractRefOrSpecSchema>): Promise<ResolutionContractSpec> => {
-          if (ref.market_id && !ref.question) {
-            const live = await venues.getMarket(ref.venue, ref.market_id);
+          const liveId = ref.market_id ?? ref.id;
+          if (liveId && !ref.question) {
+            const live = await venues.getMarket(ref.venue, liveId);
             return {
               venue: live.venue,
               marketId: live.id,
@@ -998,7 +1000,7 @@ export function registerTools(server: McpServer, venues: VenueService): void {
           }
           return {
             venue: ref.venue,
-            marketId: ref.market_id,
+            marketId: liveId,
             question: ref.question,
             category: ref.category,
             resolutionRules: ref.resolution_rules,

@@ -115,6 +115,16 @@ export function devigOdds(params: {
     throw new Error("At least 2 outcomes are required to de-vig a market");
   }
 
+  if (params.format === "implied") {
+    const hasUnitScale = params.odds.some((o) => o > 0 && o <= 1);
+    const hasPctScale = params.odds.some((o) => o > 1);
+    if (hasUnitScale && hasPctScale) {
+      throw new Error(
+        `Mixed probability (0-1) and percentage (1-100) scales in implied odds [${params.odds.join(", ")}]. Use one consistent scale.`
+      );
+    }
+  }
+
   const rawProbs = params.odds.map((o) => oddsToImpliedProbability(o, params.format));
   const overround = rawProbs.reduce((acc, p) => acc + p, 0);
   const holdPct = ((overround - 1) / overround) * 100;
@@ -758,48 +768,76 @@ export function sizePortfolioKelly(params: {
     standaloneFull.push(Math.max(0, meanRet / b));
   }
 
-  // Build covariance matrix Sigma (n x n) and solve Sigma * f = mu via Gaussian elimination with partial pivoting
-  const A: number[][] = Array.from({ length: n }, (_, i) =>
-    Array.from({ length: n }, (_, j) => {
-      const si = std[i]!;
-      const sj = std[j]!;
-      return i === j ? si * si : rho * si * sj;
-    })
-  );
-  const rhs = [...mu];
+  // Solve long-only quadratic Kelly (max mu^T f - 0.5 f^T Sigma f, s.t. f >= 0)
+  // via order-invariant active-set Gaussian elimination with partial pivoting.
+  const solveSubset = (active: number[]): number[] => {
+    const m = active.length;
+    const A: number[][] = Array.from({ length: m }, (_, i) =>
+      Array.from({ length: m }, (_, j) => {
+        const ai = active[i]!;
+        const aj = active[j]!;
+        const si = std[ai]!;
+        const sj = std[aj]!;
+        return i === j ? si * si : rho * si * sj;
+      })
+    );
+    const rhs = active.map((idx) => mu[idx]!);
 
-  for (let col = 0; col < n; col += 1) {
-    let pivotRow = col;
-    for (let r = col + 1; r < n; r += 1) {
-      if (Math.abs(A[r]![col]!) > Math.abs(A[pivotRow]![col]!)) pivotRow = r;
-    }
-    if (pivotRow !== col) {
-      [A[col], A[pivotRow]] = [A[pivotRow]!, A[col]!];
-      [rhs[col], rhs[pivotRow]] = [rhs[pivotRow]!, rhs[col]!];
-    }
-    const pivot = A[col]![col]!;
-    if (Math.abs(pivot) < 1e-12) continue;
-    for (let r = col + 1; r < n; r += 1) {
-      const factor = A[r]![col]! / pivot;
-      for (let c = col; c < n; c += 1) {
-        A[r]![c] = A[r]![c]! - factor * A[col]![c]!;
+    for (let col = 0; col < m; col += 1) {
+      let pivotRow = col;
+      for (let r = col + 1; r < m; r += 1) {
+        if (Math.abs(A[r]![col]!) > Math.abs(A[pivotRow]![col]!)) pivotRow = r;
       }
-      rhs[r] = rhs[r]! - factor * rhs[col]!;
+      if (pivotRow !== col) {
+        [A[col], A[pivotRow]] = [A[pivotRow]!, A[col]!];
+        [rhs[col], rhs[pivotRow]] = [rhs[pivotRow]!, rhs[col]!];
+      }
+      const pivot = A[col]![col]!;
+      if (Math.abs(pivot) < 1e-12) continue;
+      for (let r = col + 1; r < m; r += 1) {
+        const factor = A[r]![col]! / pivot;
+        for (let c = col; c < m; c += 1) {
+          A[r]![c] = A[r]![c]! - factor * A[col]![c]!;
+        }
+        rhs[r] = rhs[r]! - factor * rhs[col]!;
+      }
     }
-  }
 
+    const sol = new Array<number>(m).fill(0);
+    for (let r = m - 1; r >= 0; r -= 1) {
+      const pivot = A[r]![r]!;
+      if (Math.abs(pivot) < 1e-12) {
+        sol[r] = 0;
+        continue;
+      }
+      let sum = rhs[r]!;
+      for (let c = r + 1; c < m; c += 1) {
+        sum -= A[r]![c]! * sol[c]!;
+      }
+      sol[r] = sum / pivot;
+    }
+    return sol;
+  };
+
+  let active = Array.from({ length: n }, (_, i) => i).filter((i) => mu[i]! > 0);
   const rawWeights = new Array<number>(n).fill(0);
-  for (let r = n - 1; r >= 0; r -= 1) {
-    const pivot = A[r]![r]!;
-    if (Math.abs(pivot) < 1e-12) {
-      rawWeights[r] = 0;
-      continue;
+  while (active.length > 0) {
+    const sol = solveSubset(active);
+    let minVal = 0;
+    let minPos = -1;
+    for (let k = 0; k < sol.length; k += 1) {
+      if (sol[k]! < minVal) {
+        minVal = sol[k]!;
+        minPos = k;
+      }
     }
-    let sum = rhs[r]!;
-    for (let c = r + 1; c < n; c += 1) {
-      sum -= A[r]![c]! * rawWeights[c]!;
+    if (minPos === -1) {
+      for (let k = 0; k < active.length; k += 1) {
+        rawWeights[active[k]!] = Math.max(0, sol[k]!);
+      }
+      break;
     }
-    rawWeights[r] = Math.max(0, sum / pivot);
+    active = active.filter((_, k) => k !== minPos);
   }
 
   // Apply Kelly multiplier & cap by standalone full Kelly * multiplier

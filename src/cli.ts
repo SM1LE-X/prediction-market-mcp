@@ -88,13 +88,20 @@ function parseArgs(argv: string[]): CliConfig {
       i += 1;
     } else if (arg === "--help" || arg === "-h") showHelp = true;
     else if (arg === "--version" || arg === "-v") showVersion = true;
+    else {
+      throw new Error(`Unknown argument: "${arg}". Run with --help for usage.`);
+    }
+  }
+
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid PORT value: "${process.env.PORT ?? port}"`);
   }
 
   return { mode, port, hostname, initTarget, writeConfig, showHelp, showVersion, outPath, snapshotLimit };
 }
 
 function printHelp(): void {
-  process.stderr.write(
+  process.stdout.write(
     [
       `@sm1le-x/${SERVER_NAME} v${SERVER_VERSION} (${runtimeLabel()})`,
       "",
@@ -196,7 +203,7 @@ async function runDemo(): Promise<number> {
   }
 
   process.stdout.write("─".repeat(78) + "\n");
-  process.stdout.write("13 MCP tools ready. Run `--init cursor` or `npx wrangler deploy` for Cloudflare Workers.\n");
+  process.stdout.write("14 MCP tools ready. Run `--init cursor` or `npx wrangler deploy` for Cloudflare Workers.\n");
   return 0;
 }
 

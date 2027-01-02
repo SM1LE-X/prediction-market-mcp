@@ -11,15 +11,16 @@
     "prediction-market-mcp": "./dist/cli.js"
   },
   "files": [
-    "dist",
+    "dist/cli.js",
+    "migrations",
     "README.md",
     "LICENSE",
     "server.json"
   ],
   "scripts": {
     "dev": "bun run src/cli.ts",
-    "build": "bun build src/cli.ts --outdir dist --target node --sourcemap=linked && chmod +x dist/cli.js",
-    "prepare": "bun run build",
+    "build": "bun build src/cli.ts --outdir dist --target node && chmod +x dist/cli.js",
+    "prepublishOnly": "bun run build",
     "start": "node dist/cli.js",
     "start:http": "node dist/cli.js --http --port 3000",
     "doctor": "node dist/cli.js --doctor",

@@ -35,6 +35,8 @@ export interface RawLimitlessMarket {
   status?: string;
   expired?: boolean;
   tradeType?: string;
+  marketType?: string;
+  markets?: RawLimitlessMarket[];
 }
 
 export interface RawLimitlessOrderbook {
@@ -42,9 +44,27 @@ export interface RawLimitlessOrderbook {
   asks?: Array<{ price: number | string; size: number | string; side?: string }>;
 }
 
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&#(\d+);/g, (_, code) => {
+      const n = Number(code);
+      return Number.isFinite(n) ? String.fromCodePoint(n) : _;
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const n = Number.parseInt(hex, 16);
+      return Number.isFinite(n) ? String.fromCodePoint(n) : _;
+    });
+}
+
 function stripHtml(html: string | undefined): string | null {
   if (!html) return null;
-  const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  const text = decodeHtmlEntities(html.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
   return text || null;
 }
 
@@ -108,18 +128,19 @@ export function normalizeLimitlessMarket(raw: RawLimitlessMarket, includeRules =
 }
 
 /**
- * Limitless CLOB reports resting sizes in 6-decimal USDC micro-units (e.g. 98000000 = 98 shares).
+ * Limitless CLOB always reports resting sizes in 6-decimal USDC micro-units
+ * (e.g. 98000000 = 98 shares, 5000 = 0.005 shares).
  */
 function buildLimitlessLevels(
   rawLevels: Array<{ price: number | string; size: number | string }> | undefined,
-  sortDir: "asc" | "desc"
+  sortDir: "asc" | "desc",
+  scaleMicroUnits = true
 ): OrderbookLevel[] {
   const parsed = (rawLevels ?? [])
     .map((l) => {
       const price = toNum(l.price);
       const rawSize = toNum(l.size);
-      // Convert 6-decimal micro-units to human share units
-      const size = rawSize >= 10_000 ? rawSize / 1e6 : rawSize;
+      const size = scaleMicroUnits ? rawSize / 1e6 : rawSize;
       return { price, size };
     })
     .filter((l) => l.price > 0 && l.price < 1 && l.size > 0)
@@ -151,11 +172,13 @@ export function normalizeLimitlessOrderbook(
     const yesAsks = asks;
     bids = buildLimitlessLevels(
       yesAsks.map((l) => ({ price: round(1 - l.price, 6), size: l.size })),
-      "desc"
+      "desc",
+      false
     );
     asks = buildLimitlessLevels(
       yesBids.map((l) => ({ price: round(1 - l.price, 6), size: l.size })),
-      "asc"
+      "asc",
+      false
     );
   }
 
@@ -201,7 +224,32 @@ export class LimitlessAdapter {
       const resp = await this.http.getJson<{ data?: RawLimitlessMarket[] }>(
         `${LIMITLESS_BASE}/markets/active?limit=${capped}`
       );
-      return (resp.data ?? []).map((m) => normalizeLimitlessMarket(m, false));
+      const out: NormalizedMarket[] = [];
+      for (const raw of resp.data ?? []) {
+        if (raw.marketType === "group" && Array.isArray(raw.markets) && raw.markets.length > 0) {
+          for (const child of raw.markets) {
+            if (!child.slug || child.expired) continue;
+            const childTitle =
+              child.title && raw.title && !child.title.toLowerCase().includes(raw.title.toLowerCase().slice(0, 12))
+                ? `${raw.title} — ${child.title}`
+                : child.title || raw.title;
+            out.push(
+              normalizeLimitlessMarket(
+                {
+                  ...child,
+                  title: childTitle,
+                  categories: child.categories?.length ? child.categories : raw.categories,
+                  expirationTimestamp: child.expirationTimestamp ?? raw.expirationTimestamp,
+                },
+                false
+              )
+            );
+          }
+        } else if (raw.marketType !== "group") {
+          out.push(normalizeLimitlessMarket(raw, false));
+        }
+      }
+      return out.slice(0, Math.max(limit, 25));
     });
   }
 
@@ -218,10 +266,31 @@ export class LimitlessAdapter {
   async getOrderbook(slug: string, outcome: "yes" | "no" = "yes"): Promise<NormalizedOrderbook> {
     const cleanSlug = slug.trim().replace(/:(yes|no)$/i, "");
     return this.bookCache.getOrSet(`book:${cleanSlug}:${outcome}`, async () => {
-      const raw = await this.http.getJson<RawLimitlessOrderbook>(
-        `${LIMITLESS_BASE}/markets/${encodeURIComponent(cleanSlug)}/orderbook`
-      );
-      return normalizeLimitlessOrderbook(raw, cleanSlug, outcome);
+      try {
+        const raw = await this.http.getJson<RawLimitlessOrderbook>(
+          `${LIMITLESS_BASE}/markets/${encodeURIComponent(cleanSlug)}/orderbook`
+        );
+        return normalizeLimitlessOrderbook(raw, cleanSlug, outcome);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("HTTP 404")) {
+          // Check if caller passed a multi-outcome group parent slug
+          try {
+            const detail = await this.http.getJson<RawLimitlessMarket>(
+              `${LIMITLESS_BASE}/markets/${encodeURIComponent(cleanSlug)}`
+            );
+            if (detail.marketType === "group" && Array.isArray(detail.markets) && detail.markets.length > 0) {
+              const sample = detail.markets.slice(0, 5).map((c) => c.slug).join(", ");
+              throw new Error(
+                `Limitless "${cleanSlug}" is a multi-outcome group market without a parent orderbook. Query one of its child market slugs instead (e.g. ${sample}).`
+              );
+            }
+          } catch (inner) {
+            if (inner instanceof Error && inner.message.includes("multi-outcome group market")) throw inner;
+          }
+        }
+        throw err;
+      }
     });
   }
 
